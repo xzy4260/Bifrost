@@ -1,6 +1,7 @@
 import { BaseProviderSelector } from "@/components/ui/baseProviderSelector";
 import { Button } from "@/components/ui/button";
 import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { getErrorMessage, setProviderFormDirtyState, useAppDispatch } from "@/lib/store";
@@ -83,6 +84,9 @@ export function ApiStructureFormFragment({ provider }: Props) {
 			buildProviderUpdatePayload(provider, {
 				custom_provider_config: {
 					base_provider_type: data.base_provider_type as unknown as BaseProvider,
+					// The format stays OpenAI-compatible across config edits, so the sheet keeps
+					// rendering it as its own type rather than collapsing back to "OpenAI".
+					openai_compatible: provider.custom_provider_config?.openai_compatible,
 					is_key_less: data.is_key_less ?? false,
 					does_not_send_done_marker: data.does_not_send_done_marker ?? false,
 					wait_for_usage: data.wait_for_usage ?? false,
@@ -137,12 +141,18 @@ export function ApiStructureFormFragment({ provider }: Props) {
 							<FormItem>
 								<FormLabel>{t("providers.baseProviderType")}</FormLabel>
 								<FormControl>
-									<BaseProviderSelector
-										placeholder={t("providers.selectBaseProvider")}
-										value={field.value}
-										onChange={field.onChange}
-										disabled
-									/>
+									{provider.custom_provider_config?.openai_compatible ? (
+										// A compatible endpoint is its own format in the UI even though it is
+										// served by the OpenAI provider internally.
+										<Input value={t("providers.openaiCompatibleFormat")} readOnly disabled />
+									) : (
+										<BaseProviderSelector
+											placeholder={t("providers.selectBaseProvider")}
+											value={field.value}
+											onChange={field.onChange}
+											disabled
+										/>
+									)}
 								</FormControl>
 								<FormDescription>{t("providers.baseProviderTypeHelp")}</FormDescription>
 								<FormMessage />

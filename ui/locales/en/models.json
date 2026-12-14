@@ -942,7 +942,11 @@
 			}
 		},
 		"customBaseUrlRequired": "Base URL is required",
-		"openaiCompatibleBaseUrlV1": "OpenAI-Compatible API does not append /v1; the base URL must end with /v1"
+		"openaiCompatibleFormat": "OpenAI Compatible",
+		"openaiCompatibleEndpoint": "Endpoint",
+		"openaiCompatibleEndpointHelp": "Pick the endpoint this provider serves. A URL that does not end with it is completed on save; a complete URL switches the selection to match.",
+		"userAgent": "User-Agent",
+		"userAgentHelp": "Overrides the User-Agent header sent to this provider. Leave empty to use the default (gray placeholder)."
 	},
 	"modelCatalog": {
 		"editInDatasheet": "Edit datasheet entry",

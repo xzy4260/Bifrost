@@ -618,3 +618,41 @@ export function cleanPathOverrides(overrides?: Record<string, string | undefined
 
 	return entries.length ? (Object.fromEntries(entries) as Record<string, string>) : undefined;
 }
+
+// The complete endpoint URLs an "OpenAI compatible" custom provider can point at. The
+// provider's base URL is stored as the full endpoint, so the operator's choice is the
+// last path segment rather than a separate field.
+export const OPENAI_COMPATIBLE_ENDPOINTS = ["chat/completions", "responses"] as const;
+
+export type OpenAICompatibleEndpoint = (typeof OPENAI_COMPATIBLE_ENDPOINTS)[number];
+
+const trimmedEndpointURL = (url?: string) => (url ?? "").trim().replace(/\/+$/, "");
+
+/** Reports which OpenAI-compatible endpoint a URL already ends with, if any. */
+export function detectOpenAICompatibleEndpoint(url?: string): OpenAICompatibleEndpoint | undefined {
+	const trimmed = trimmedEndpointURL(url);
+	return OPENAI_COMPATIBLE_ENDPOINTS.find((endpoint) => trimmed.toLowerCase().endsWith(`/${endpoint}`));
+}
+
+/**
+ * Returns the base URL to store for an OpenAI-compatible provider: a URL already ending in
+ * one of the endpoints is kept verbatim, anything else gets the selected endpoint appended.
+ */
+export function completeOpenAICompatibleURL(url: string, endpoint: OpenAICompatibleEndpoint): string {
+	const trimmed = (url ?? "").trim();
+	if (!trimmed) return "";
+	if (detectOpenAICompatibleEndpoint(trimmed)) return trimmed;
+	return `${trimmedEndpointURL(trimmed)}/${endpoint}`;
+}
+
+/**
+ * Rewrites the endpoint segment of a URL, so switching the selected endpoint keeps every
+ * other part of the operator's URL intact.
+ */
+export function withOpenAICompatibleEndpoint(url: string, endpoint: OpenAICompatibleEndpoint): string {
+	const trimmed = (url ?? "").trim();
+	if (!trimmed) return "";
+	const current = detectOpenAICompatibleEndpoint(trimmed);
+	if (!current) return `${trimmedEndpointURL(trimmed)}/${endpoint}`;
+	return `${trimmedEndpointURL(trimmed).slice(0, -current.length)}${endpoint}`;
+}

@@ -11,7 +11,6 @@ import {
 	InjectedToolsFormFragment,
 	OpenAIConfigFormFragment,
 	PassthroughFormFragment,
-	PricingFormFragment,
 	ProxyFormFragment,
 } from "../fragments";
 import { sendsTypesafeHeaders } from "../fragments/betaHeadersFormFragment";
@@ -79,10 +78,6 @@ const availableTabs = (
 	tabs.push({
 		id: "prompt-cache",
 		label: t("providers.promptCaching"),
-	});
-	tabs.push({
-		id: "pricing",
-		label: t("modelCatalog.pricing"),
 	});
 	tabs.push({
 		id: "tools",
@@ -190,9 +185,6 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 							</TabsContent>
 							<TabsContent value="prompt-cache">
 								<PromptCacheFormFragment provider={provider} />
-							</TabsContent>
-							<TabsContent value="pricing">
-								<PricingFormFragment provider={provider} />
 							</TabsContent>
 							<TabsContent value="tools">
 								<InjectedToolsFormFragment provider={provider} />

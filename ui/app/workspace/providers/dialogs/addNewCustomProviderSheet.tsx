@@ -9,10 +9,17 @@ import i18n from "@/lib/i18n";
 import { getErrorMessage, useCreateProviderMutation } from "@/lib/store";
 import { BaseProvider, BaseProviderNames, ModelProviderName } from "@/lib/types/config";
 import { allowedRequestsSchema } from "@/lib/types/schemas";
-import { cleanPathOverrides } from "@/lib/utils/validation";
+import {
+	OPENAI_COMPATIBLE_ENDPOINTS,
+	cleanPathOverrides,
+	completeOpenAICompatibleURL,
+	detectOpenAICompatibleEndpoint,
+	withOpenAICompatibleEndpoint,
+	type OpenAICompatibleEndpoint,
+} from "@/lib/utils/validation";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
@@ -21,41 +28,27 @@ import { useTranslation } from "react-i18next";
 
 const OPENAI_COMPATIBLE_FORMAT = "openai-compatible";
 
-const formSchema = z
-	.object({
-		name: z.string().min(1),
-		baseFormat: z.string().min(1),
-		base_url: z
-			.string()
-			.min(1, { error: () => i18n.t("providers.customBaseUrlRequired", { ns: "models" }) })
-			.url({ error: () => i18n.t("validation.validUrl") }),
+const formSchema = z.object({
+	name: z.string().min(1),
+	baseFormat: z.string().min(1),
+	base_url: z
+		.string()
+		.min(1, { error: () => i18n.t("providers.customBaseUrlRequired", { ns: "models" }) })
+		.url({ error: () => i18n.t("validation.validUrl") }),
 	allowed_requests: allowedRequestsSchema,
 	request_path_overrides: z.record(z.string(), z.string().optional()).optional(),
 	is_key_less: z.boolean().optional(),
 	does_not_send_done_marker: z.boolean().optional(),
 	wait_for_usage: z.boolean().optional(),
-		allow_private_network: z.boolean().optional(),
-	})
-	.superRefine((data, ctx) => {
-		// This is the one format where Bifrost does not append /v1 itself, so the
-		// URL has to carry it. It is stripped again before the config is saved.
-		if (data.baseFormat !== OPENAI_COMPATIBLE_FORMAT) return;
-		if (!/\/v1\/?$/.test(data.base_url)) {
-			ctx.addIssue({
-				code: "custom",
-				path: ["base_url"],
-				message: i18n.t("providers.openaiCompatibleBaseUrlV1", { ns: "models" }),
-			});
-		}
-	});
+	allow_private_network: z.boolean().optional(),
+});
 
 type FormData = z.infer<typeof formSchema>;
 
-// The picker's rows, module-level so the list keeps one identity across renders.
-const BASE_FORMAT_VALUES: readonly ProviderSelectorValue[] = [
-	...BaseProviderNames,
-	{ value: OPENAI_COMPATIBLE_FORMAT, label: "OpenAI-Compatible API" },
-];
+// The picker's provider rows, module-level so the list keeps one identity across renders.
+// The "OpenAI compatible" row is appended with its own label inside the sheet, since that
+// label is translated.
+const BASE_FORMAT_VALUES: readonly ProviderSelectorValue[] = BaseProviderNames;
 
 export interface AddCustomProviderSheetContentProps {
 	show?: boolean;
@@ -133,10 +126,14 @@ export function AddCustomProviderSheetContent({ show = true, onClose, onSave }: 
 	}, [show]);
 
 	const onSubmit = (data: FormData) => {
+		const isCompatibleFormat = data.baseFormat === OPENAI_COMPATIBLE_FORMAT;
 		const payload = {
 			provider: data.name as ModelProviderName,
 			custom_provider_config: {
-				base_provider_type: (data.baseFormat === OPENAI_COMPATIBLE_FORMAT ? "openai" : data.baseFormat) as BaseProvider,
+				base_provider_type: (isCompatibleFormat ? "openai" : data.baseFormat) as BaseProvider,
+				// This format keeps the endpoint URL the operator entered, so the stored URL
+				// is completed to /chat/completions or /responses rather than trimmed.
+				openai_compatible: isCompatibleFormat ? true : undefined,
 				allowed_requests: data.allowed_requests,
 				request_path_overrides: cleanPathOverrides(data.request_path_overrides),
 				is_key_less: data.is_key_less ?? false,
@@ -144,9 +141,7 @@ export function AddCustomProviderSheetContent({ show = true, onClose, onSave }: 
 				wait_for_usage: data.wait_for_usage ?? false,
 			},
 			network_config: {
-				// Bifrost appends /v1 to every OpenAI-format path, so the /v1 typed for
-				// this format is dropped here instead of being doubled upstream.
-				base_url: data.baseFormat === OPENAI_COMPATIBLE_FORMAT ? data.base_url.replace(/\/v1\/?$/, "") : data.base_url,
+				base_url: isCompatibleFormat ? completeOpenAICompatibleURL(data.base_url, endpoint) : data.base_url,
 				allow_private_network: data.allow_private_network ?? false,
 				default_request_timeout_in_seconds: DefaultNetworkConfig.default_request_timeout_in_seconds,
 				max_retries: 0,
@@ -174,9 +169,22 @@ export function AddCustomProviderSheetContent({ show = true, onClose, onSave }: 
 	// Only the OpenAI stream loops read this flag; every other base format ignores it.
 	const isDoneMarkerToggleDisabled = baseFormat !== "openai" && !isOpenAICompatible;
 	const baseUrlPlaceholder = useMemo(
-		() => (isOpenAICompatible ? "https://api.your-provider.com/v1" : "https://api.your-provider.com"),
+		() => (isOpenAICompatible ? "https://api.your-provider.com/v1/chat/completions" : "https://api.your-provider.com"),
 		[isOpenAICompatible],
 	);
+	const baseFormatValues = useMemo<readonly ProviderSelectorValue[]>(
+		() => [...BASE_FORMAT_VALUES, { value: OPENAI_COMPATIBLE_FORMAT, label: t("providers.openaiCompatibleFormat") }],
+		[t],
+	);
+
+	// The endpoint is whichever one the URL ends with; typing a complete URL switches the
+	// choice instead of forcing the operator to match the two by hand.
+	const [endpoint, setEndpoint] = useState<OpenAICompatibleEndpoint>(OPENAI_COMPATIBLE_ENDPOINTS[0]);
+	const baseUrlValue = form.watch("base_url");
+	useEffect(() => {
+		const detected = detectOpenAICompatibleEndpoint(baseUrlValue);
+		if (detected) setEndpoint(detected);
+	}, [baseUrlValue]);
 	// wait_for_usage only has meaning once the stream ends on finish_reason, so the
 	// toggle is nested under does_not_send_done_marker rather than offered on its own.
 	const doesNotSendDoneMarker = form.watch("does_not_send_done_marker");
@@ -234,7 +242,7 @@ export function AddCustomProviderSheetContent({ show = true, onClose, onSave }: 
 										<FormControl>
 											<ProviderSelector
 												source="values"
-												values={BASE_FORMAT_VALUES}
+												values={baseFormatValues}
 												data-testid="base-provider-select"
 												value={field.value}
 												onChange={field.onChange}
@@ -246,6 +254,35 @@ export function AddCustomProviderSheetContent({ show = true, onClose, onSave }: 
 								</FormItem>
 							)}
 						/>
+						{isOpenAICompatible && (
+							<div className="flex flex-col gap-2">
+								<span className="text-sm font-medium">{t("providers.openaiCompatibleEndpoint")}</span>
+								<div className="flex flex-wrap gap-2">
+									{OPENAI_COMPATIBLE_ENDPOINTS.map((value) => (
+										<Button
+											key={value}
+											type="button"
+											size="sm"
+											variant={endpoint === value ? "default" : "outline"}
+											disabled={!hasProviderCreateAccess}
+											onClick={() => {
+												setEndpoint(value);
+												const current = form.getValues("base_url");
+												if (current?.trim()) {
+													form.setValue("base_url", withOpenAICompatibleEndpoint(current, value), {
+														shouldValidate: true,
+													});
+												}
+											}}
+											data-testid={`openai-compatible-endpoint-${value.replace("/", "-")}`}
+										>
+											/{value}
+										</Button>
+									))}
+								</div>
+								<p className="text-muted-foreground text-xs">{t("providers.openaiCompatibleEndpointHelp")}</p>
+							</div>
+						)}
 						<FormField
 							control={form.control}
 							name="base_url"

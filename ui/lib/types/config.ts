@@ -633,6 +633,9 @@ export interface CustomProviderConfig {
 	is_key_less?: boolean;
 	does_not_send_done_marker?: boolean;
 	wait_for_usage?: boolean;
+	// Marks a provider created as an "OpenAI compatible" endpoint: base_url is the complete
+	// endpoint URL (ending in /chat/completions or /responses) rather than a host root.
+	openai_compatible?: boolean;
 	allowed_requests?: AllowedRequests;
 	request_path_overrides?: Record<string, string>;
 }

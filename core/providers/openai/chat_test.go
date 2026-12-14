@@ -3741,3 +3741,60 @@ func TestOpenAIChatRequest_MessageLevelCacheControlIngress(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, strings.Count(string(body), `"cache_control"`), "all three breakpoints must reach OpenRouter: %s", body)
 }
+
+// An "OpenAI compatible" custom provider stores the complete endpoint URL. The chosen
+// endpoint is served verbatim (no /v1 appended twice), and every other path resolves
+// against the URL's parent so models, embeddings, etc. keep working.
+func TestOpenAICompatibleEndpointRequestURLs(t *testing.T) {
+	newProvider := func(baseURL string, compatible bool) *OpenAIProvider {
+		return NewOpenAIProvider(&schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{BaseURL: baseURL},
+			CustomProviderConfig: &schemas.CustomProviderConfig{
+				BaseProviderType:  schemas.OpenAI,
+				CustomProviderKey: "acme",
+				OpenAICompatible:  compatible,
+			},
+		}, testNoopLogger{})
+	}
+	newCtx := func(t *testing.T) *schemas.BifrostContext {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		t.Cleanup(cancel)
+		return ctx
+	}
+
+	t.Run("chat endpoint is served as typed", func(t *testing.T) {
+		provider := newProvider("https://acme.test/v1/chat/completions", true)
+		ctx := newCtx(t)
+		require.Equal(t, "https://acme.test/v1/chat/completions",
+			provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionRequest))
+		require.Equal(t, "https://acme.test/v1/chat/completions",
+			provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionStreamRequest))
+		require.Equal(t, "https://acme.test/v1/responses",
+			provider.buildRequestURL(ctx, "/v1/responses", schemas.ResponsesRequest))
+		require.Equal(t, "https://acme.test/v1/models",
+			provider.buildRequestURL(ctx, "/v1/models", schemas.ListModelsRequest))
+	})
+
+	t.Run("responses endpoint is served as typed", func(t *testing.T) {
+		provider := newProvider("https://acme.test/v1/responses", true)
+		ctx := newCtx(t)
+		require.Equal(t, "https://acme.test/v1/responses",
+			provider.buildRequestURL(ctx, "/v1/responses", schemas.ResponsesStreamRequest))
+		require.Equal(t, "https://acme.test/v1/chat/completions",
+			provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionRequest))
+	})
+
+	t.Run("incomplete URL keeps the historical append", func(t *testing.T) {
+		provider := newProvider("https://acme.test", true)
+		ctx := newCtx(t)
+		require.Equal(t, "https://acme.test/v1/chat/completions",
+			provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionRequest))
+	})
+
+	t.Run("plain custom provider is unchanged", func(t *testing.T) {
+		provider := newProvider("https://acme.test/v1/chat/completions", false)
+		ctx := newCtx(t)
+		require.Equal(t, "https://acme.test/v1/chat/completions/v1/chat/completions",
+			provider.buildRequestURL(ctx, "/v1/chat/completions", schemas.ChatCompletionRequest))
+	})
+}

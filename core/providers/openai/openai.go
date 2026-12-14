@@ -33,9 +33,13 @@ type OpenAIProvider struct {
 	sendBackRawRequest   bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse  bool                          // Whether to include raw response in BifrostResponse
 	customProviderConfig *schemas.CustomProviderConfig // Custom provider config
-	disableStore         bool                          // Whether to force store=false on outgoing requests
-	authHTTPClient       *http.Client                  // Client for oauth_key_config token exchanges, routed through proxy_config
-	tokens               *tokencache.Cache[string]     // Tokens minted from oauth_key_config, one slot per credential
+	// compatibleEndpointURL is the complete endpoint URL of an "OpenAI compatible" custom
+	// provider, served as typed; compatibleEndpointPath names the request types it serves.
+	compatibleEndpointURL  string
+	compatibleEndpointPath string
+	disableStore           bool                      // Whether to force store=false on outgoing requests
+	authHTTPClient         *http.Client              // Client for oauth_key_config token exchanges, routed through proxy_config
+	tokens                 *tokencache.Cache[string] // Tokens minted from oauth_key_config, one slot per credential
 }
 
 // NewOpenAIProvider creates a new OpenAI provider instance.
@@ -71,17 +75,34 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 	}
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
 
+	// An "OpenAI compatible" custom provider stores the complete endpoint URL the operator
+	// typed. Serve that endpoint verbatim, and resolve every other path against its parent so
+	// /v1 is not appended twice (the endpoint URL already carries it when the operator says so).
+	var compatibleEndpointURL, compatibleEndpointPath string
+	if config.CustomProviderConfig != nil && config.CustomProviderConfig.OpenAICompatible {
+		if endpoint, ok := openAICompatibleEndpoint(config.NetworkConfig.BaseURL); ok {
+			compatibleEndpointURL = config.NetworkConfig.BaseURL
+			compatibleEndpointPath = endpoint
+			// Bifrost appends /v1 itself, so the endpoint's /v1 belongs to its parent, not
+			// to the URL the paths are resolved against.
+			root := trimSuffixFold(strings.TrimSuffix(config.NetworkConfig.BaseURL, endpoint), "/v1")
+			config.NetworkConfig.BaseURL = strings.TrimRight(root, "/")
+		}
+	}
+
 	return &OpenAIProvider{
-		logger:               logger,
-		client:               client,
-		streamingClient:      streamingClient,
-		networkConfig:        config.NetworkConfig,
-		sendBackRawRequest:   config.SendBackRawRequest,
-		sendBackRawResponse:  config.SendBackRawResponse,
-		customProviderConfig: config.CustomProviderConfig,
-		disableStore:         config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
-		authHTTPClient:       providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
-		tokens:               tokencache.New[string](tokencache.Options{}),
+		logger:                 logger,
+		client:                 client,
+		streamingClient:        streamingClient,
+		networkConfig:          config.NetworkConfig,
+		sendBackRawRequest:     config.SendBackRawRequest,
+		sendBackRawResponse:    config.SendBackRawResponse,
+		customProviderConfig:   config.CustomProviderConfig,
+		compatibleEndpointURL:  compatibleEndpointURL,
+		compatibleEndpointPath: compatibleEndpointPath,
+		disableStore:           config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
+		authHTTPClient:         providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
+		tokens:                 tokencache.New[string](tokencache.Options{}),
 	}
 }
 
@@ -114,7 +135,47 @@ func (provider *OpenAIProvider) buildRequestURL(ctx *schemas.BifrostContext, def
 	if isCompleteURL {
 		return path
 	}
+	// An "OpenAI compatible" custom provider serves its typed endpoint verbatim; the provider's
+	// base URL was narrowed to that endpoint's parent at construction time for every other path.
+	if provider.compatibleEndpointURL != "" && requestTypeServedByEndpoint(provider.compatibleEndpointPath, requestType) {
+		return provider.compatibleEndpointURL
+	}
 	return provider.networkConfig.BaseURL + path
+}
+
+// openAICompatibleEndpoints are the complete endpoint URLs an "OpenAI compatible" custom
+// provider may carry as its base URL.
+var openAICompatibleEndpoints = []string{"/chat/completions", "/responses"}
+
+// openAICompatibleEndpoint reports the endpoint suffix baseURL ends with, if any, preserving
+// the operator's casing so the suffix can be trimmed back off the URL.
+func openAICompatibleEndpoint(baseURL string) (string, bool) {
+	for _, endpoint := range openAICompatibleEndpoints {
+		if len(baseURL) >= len(endpoint) && strings.EqualFold(baseURL[len(baseURL)-len(endpoint):], endpoint) {
+			return baseURL[len(baseURL)-len(endpoint):], true
+		}
+	}
+	return "", false
+}
+
+// requestTypeServedByEndpoint reports whether requestType is the request the compatible
+// endpoint URL itself answers.
+func requestTypeServedByEndpoint(endpoint string, requestType schemas.RequestType) bool {
+	switch endpoint {
+	case "/chat/completions":
+		return requestType == schemas.ChatCompletionRequest || requestType == schemas.ChatCompletionStreamRequest
+	case "/responses":
+		return requestType == schemas.ResponsesRequest || requestType == schemas.ResponsesStreamRequest
+	}
+	return false
+}
+
+// trimSuffixFold removes suffix from s when it matches case-insensitively.
+func trimSuffixFold(s, suffix string) string {
+	if len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return s[:len(s)-len(suffix)]
+	}
+	return s
 }
 
 func (provider *OpenAIProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {

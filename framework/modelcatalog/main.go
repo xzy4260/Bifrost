@@ -50,6 +50,10 @@ type ModelCatalog struct {
 	// 0 means "no cap known" and is cached too, so a model missing from the
 	// sheet pays the full-table capability scan once per generation, not per request.
 	maxOutputTokens *gencache.Cache[int]
+	// capabilityEntries memoizes the datasheet capability record per provider+model.
+	// A capability miss scans the whole sheet, and the catalog listing asks for every
+	// model several times per request, so the scan is paid once per generation.
+	capabilityEntries *gencache.Cache[*PricingEntry]
 
 	// MCP library sync configuration (protected by syncMu)
 	mcpLibraryURL          string

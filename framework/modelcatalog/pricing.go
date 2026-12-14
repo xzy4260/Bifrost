@@ -23,18 +23,29 @@ type (
 // (model, provider) pair. Alias lookups try the canonical model name, wire
 // model ID, and original alias key in that order. Within each model, chat,
 // responses, then text-completion entries are preferred.
+//
+// Memoized per catalog generation: a model the sheet does not carry makes the
+// lookup scan the whole sheet, and the management listing asks for every model
+// (deprecation, removal, details) on each request. Nil is cached too, so a miss
+// is paid once per generation rather than once per request. Callers treat the
+// returned entry as immutable.
 func (mc *ModelCatalog) GetModelCapabilityEntryForModel(model string, provider schemas.ModelProvider) *PricingEntry {
-	if alias, ok := mc.keyconf.ResolveAlias(provider, model); ok {
-		if alias.Config.ModelName != nil && *alias.Config.ModelName != "" {
-			if entry := mc.datasheet.GetCapabilityEntry(*alias.Config.ModelName, provider); entry != nil {
+	if mc == nil || model == "" {
+		return nil
+	}
+	return mc.capabilityEntries.GetOrCompute(lrucache.EncodeKey(string(provider), model), func() *PricingEntry {
+		if alias, ok := mc.keyconf.ResolveAlias(provider, model); ok {
+			if alias.Config.ModelName != nil && *alias.Config.ModelName != "" {
+				if entry := mc.datasheet.GetCapabilityEntry(*alias.Config.ModelName, provider); entry != nil {
+					return entry
+				}
+			}
+			if entry := mc.datasheet.GetCapabilityEntry(alias.Config.ModelID, provider); entry != nil {
 				return entry
 			}
 		}
-		if entry := mc.datasheet.GetCapabilityEntry(alias.Config.ModelID, provider); entry != nil {
-			return entry
-		}
-	}
-	return mc.datasheet.GetCapabilityEntry(model, provider)
+		return mc.datasheet.GetCapabilityEntry(model, provider)
+	})
 }
 
 // IsModelHidden reports whether the operator removed this (model, provider)

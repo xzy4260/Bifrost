@@ -12,6 +12,13 @@ import { useUpdateProviderMutation } from "@/lib/store/apis/providersApi";
 import { ModelProvider, NetworkConfig, isKnownProvider } from "@/lib/types/config";
 import { networkOnlyFormSchema, type SecretVar, type NetworkOnlyFormSchema } from "@/lib/types/schemas";
 import {
+	OPENAI_COMPATIBLE_ENDPOINTS,
+	completeOpenAICompatibleURL,
+	detectOpenAICompatibleEndpoint,
+	withOpenAICompatibleEndpoint,
+	type OpenAICompatibleEndpoint,
+} from "@/lib/utils/validation";
+import {
 	clearUnrestorableMaskedHeaders,
 	headerSecretVarsEqual,
 	toExtraHeadersPayload,
@@ -22,7 +29,7 @@ import {
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { TFunction } from "i18next";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useForm, type Resolver } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -72,6 +79,28 @@ const secondsToHumanReadable = (seconds: number, t: TFunction<"models">) => {
 	return parts.join(" ");
 };
 
+// Gray default offered for the dedicated User-Agent field: providers that gate on the
+// header let the operator replace it without having to remember the header name.
+const DEFAULT_USER_AGENT = "Bifrost/1.0.4";
+
+const isUserAgentHeader = (name: string) => name.trim().toLowerCase() === "user-agent";
+
+// The dedicated User-Agent field owns that one header, so the extra-headers table shows the rest.
+function splitUserAgentHeader(headers?: Record<string, SecretVar>) {
+	let name: string | undefined;
+	let value: SecretVar | undefined;
+	const rest: Record<string, SecretVar> = {};
+	for (const [headerName, headerValue] of Object.entries(headers ?? {})) {
+		if (!isUserAgentHeader(headerName)) {
+			rest[headerName] = headerValue;
+			continue;
+		}
+		name ??= headerName;
+		value ??= headerValue;
+	}
+	return { name, value, rest };
+}
+
 export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 	const { t } = useTranslation("models");
 	const dispatch = useAppDispatch();
@@ -117,6 +146,43 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 	const defaultHeaders = form.formState.defaultValues?.network_config?.extra_headers as Record<string, SecretVar> | undefined;
 	const isDirty = form.formState.isDirty || !headerSecretVarsEqual(watchedHeaders, defaultHeaders);
 
+	// An "OpenAI compatible" provider stores the complete endpoint URL, so its endpoint is
+	// whatever that URL ends with and switching it rewrites just that last segment.
+	const isOpenAICompatible = provider.custom_provider_config?.openai_compatible === true;
+	const [endpoint, setEndpoint] = useState<OpenAICompatibleEndpoint>(
+		() => detectOpenAICompatibleEndpoint(provider.network_config?.base_url) ?? OPENAI_COMPATIBLE_ENDPOINTS[0],
+	);
+	const watchedBaseURL = form.watch("network_config.base_url");
+	useEffect(() => {
+		const detected = detectOpenAICompatibleEndpoint(watchedBaseURL);
+		if (detected) setEndpoint(detected);
+	}, [watchedBaseURL]);
+
+	const handleEndpointChange = (value: OpenAICompatibleEndpoint) => {
+		setEndpoint(value);
+		const current = form.getValues("network_config.base_url") ?? "";
+		if (!current.trim()) return;
+		form.setValue("network_config.base_url", withOpenAICompatibleEndpoint(current, value), {
+			shouldDirty: true,
+			shouldValidate: true,
+		});
+	};
+
+	const {
+		name: userAgentHeaderName,
+		value: userAgentValue,
+		rest: headersWithoutUserAgent,
+	} = useMemo(() => splitUserAgentHeader(watchedHeaders), [watchedHeaders]);
+	const userAgentInputValue = userAgentValue?.ref?.trim() ? userAgentValue.ref : (userAgentValue?.value ?? "");
+	const setUserAgentHeader = (text: string) => {
+		const headers = { ...(form.getValues("network_config.extra_headers") ?? {}) };
+		for (const headerName of Object.keys(headers)) {
+			if (isUserAgentHeader(headerName)) delete headers[headerName];
+		}
+		if (text.trim() !== "") headers[userAgentHeaderName ?? "User-Agent"] = { value: text, ref: "" };
+		form.setValue("network_config.extra_headers", headers, { shouldDirty: true });
+	};
+
 	useEffect(() => {
 		dispatch(setProviderFormDirtyState(isDirty));
 	}, [isDirty, dispatch]);
@@ -140,11 +206,16 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 		}
 		// extra_headers_secret_vars is response-only, so it is not sent back
 		const { extra_headers_secret_vars: _headerSecretVars, ...storedNetworkConfig }: Partial<NetworkConfig> = provider.network_config ?? {};
+		// A compatible endpoint is stored complete: the input keeps what the operator typed
+		// while the saved value gets the selected endpoint appended.
+		const baseURL = isOpenAICompatible
+			? completeOpenAICompatibleURL(data.network_config?.base_url ?? "", endpoint) || undefined
+			: data.network_config?.base_url || undefined;
 		// Create updated provider configuration
 		const updatedProvider = buildProviderUpdatePayload(provider, {
 			network_config: {
 				...storedNetworkConfig,
-				base_url: data.network_config?.base_url || undefined,
+				base_url: baseURL,
 				extra_headers: extraHeaders?.headers,
 				default_request_timeout_in_seconds:
 					data.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
@@ -168,7 +239,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 			.unwrap()
 			.then(() => {
 				toast.success(t("providers.configUpdated"));
-				form.reset(data);
+				form.reset({ ...data, network_config: { ...data.network_config, base_url: baseURL } });
 			})
 			.catch((err) => {
 				toast.error(t("providers.failedUpdateConfig"), {
@@ -203,6 +274,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				allow_private_network: provider.network_config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
 			},
 		});
+		setEndpoint(detectOpenAICompatibleEndpoint(provider.network_config?.base_url) ?? OPENAI_COMPATIBLE_ENDPOINTS[0]);
 	}, [form, provider.name, provider.network_config]);
 
 	// HTTP/2 PING keepalives only apply when HTTP/2 is enforced
@@ -217,6 +289,27 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				{/* Network Configuration */}
 				<div className="space-y-4 px-4 pb-6 md:px-6">
 					<div className="grid grid-cols-1 gap-4">
+						{isOpenAICompatible && !hideBaseURL && (
+							<div className="flex flex-col gap-2">
+								<span className="text-sm font-medium">{t("providers.openaiCompatibleEndpoint")}</span>
+								<div className="flex flex-wrap gap-2">
+									{OPENAI_COMPATIBLE_ENDPOINTS.map((value) => (
+										<Button
+											key={value}
+											type="button"
+											size="sm"
+											variant={endpoint === value ? "default" : "outline"}
+											disabled={!hasUpdateProviderAccess}
+											onClick={() => handleEndpointChange(value)}
+											data-testid={`network-config-openai-compatible-endpoint-${value}`}
+										>
+											/{value}
+										</Button>
+									))}
+								</div>
+								<p className="text-muted-foreground text-xs">{t("providers.openaiCompatibleEndpointHelp")}</p>
+							</div>
+						)}
 						{!hideBaseURL && (
 							<FormField
 								control={form.control}
@@ -544,6 +637,20 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 								</FormItem>
 							)}
 						/>
+						<div className="flex flex-col gap-2">
+							<label htmlFor="network-config-user-agent" className="text-sm font-medium">
+								{t("providers.userAgent")}
+							</label>
+							<Input
+								id="network-config-user-agent"
+								placeholder={DEFAULT_USER_AGENT}
+								value={userAgentInputValue}
+								onChange={(e) => setUserAgentHeader(e.target.value)}
+								disabled={!hasUpdateProviderAccess}
+								data-testid="network-config-user-agent-input"
+							/>
+							<p className="text-muted-foreground text-xs">{t("providers.userAgentHelp")}</p>
+						</div>
 						<FormField
 							control={form.control}
 							name="network_config.extra_headers"
@@ -551,8 +658,13 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 								<FormItem>
 									<FormControl>
 										<HeadersTable
-											value={field.value || {}}
-											onChange={(headers) => field.onChange(clearUnrestorableMaskedHeaders(headers, storedHeaderNames))}
+											value={headersWithoutUserAgent}
+											onChange={(headers) => {
+												// The dedicated User-Agent field owns that header; keep it when
+												// the rest of the table changes.
+												const merged = userAgentValue ? { ...headers, [userAgentHeaderName ?? "User-Agent"]: userAgentValue } : headers;
+												field.onChange(clearUnrestorableMaskedHeaders(merged, storedHeaderNames));
+											}}
 											keyPlaceholder={t("providers.headerName")}
 											valuePlaceholder={t("providers.headerValue")}
 											label={t("providers.extraHeaders")}

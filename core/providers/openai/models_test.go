@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/bytedance/sonic"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -193,6 +194,34 @@ func TestListModelsArrayKeepsOrganizationAndLimits(t *testing.T) {
 	require.Equal(t, "Z.ai", response.Data[0].OwnedBy)
 	require.Equal(t, schemas.Ptr(131072), response.Data[0].EffectiveContextLength())
 	require.Equal(t, schemas.Ptr(8192), response.Data[0].EffectiveMaxOutputTokens())
+}
+
+// The live decode path uses sonic, so the array shape must decode there too.
+func TestListModelsArrayDecodesWithSonic(t *testing.T) {
+	t.Parallel()
+
+	var response OpenAIListModelsResponse
+	require.NoError(t, sonic.Unmarshal([]byte(`[
+		{"id":"m1","organization":"org","limit":{"context":960000,"output":64000}},
+		{"id":"m2","context_window":{"default":300000,"supported":[300000,600000,960000]}}
+	]`), &response))
+
+	require.Len(t, response.Data, 2)
+	require.Equal(t, "org", response.Data[0].OwnedBy)
+	require.Equal(t, schemas.Ptr(960000), response.Data[0].EffectiveContextLength())
+	require.Equal(t, schemas.Ptr(960000), response.Data[1].EffectiveContextLength())
+}
+
+// A served list must carry OpenAI's list envelope, not an empty object.
+func TestOpenAIListModelsResponseEnvelope(t *testing.T) {
+	t.Parallel()
+
+	response := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{
+		Data: []schemas.Model{{ID: "m1"}},
+	})
+	require.NotNil(t, response)
+	require.Equal(t, "list", response.Object)
+	require.Equal(t, "model", response.Data[0].Object)
 }
 
 func TestModelRetrieveResponseShape(t *testing.T) {

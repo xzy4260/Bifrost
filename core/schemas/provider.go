@@ -627,6 +627,12 @@ type CustomProviderConfig struct {
 	RequestPathOverrides  map[RequestType]string `json:"request_path_overrides,omitempty"` // Mapping of request type to its custom path which will override the default path of the provider (not allowed for Bedrock)
 	DoesNotSendDoneMarker bool                   `json:"does_not_send_done_marker"`        // Upstream ends its SSE stream after finish_reason without sending data: [DONE]
 	WaitForUsage          bool                   `json:"wait_for_usage"`                   // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
+	// OpenAICompatible marks a provider created as an "OpenAI compatible" endpoint.
+	// BaseProviderType stays openai so request/response translation is unchanged, while
+	// network_config.base_url holds the complete endpoint URL (ending in /chat/completions
+	// or /responses) exactly as the operator entered it. Requests of that type are sent to
+	// that URL verbatim; every other path resolves against its parent.
+	OpenAICompatible bool `json:"openai_compatible,omitempty"`
 }
 
 // IsOperationAllowed checks if a specific operation is allowed for this custom provider

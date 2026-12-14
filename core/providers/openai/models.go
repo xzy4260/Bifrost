@@ -103,7 +103,10 @@ func ToOpenAIListModelsResponse(response *schemas.BifrostListModelsResponse) *Op
 		return nil
 	}
 	openaiResponse := &OpenAIListModelsResponse{
-		Data: make([]OpenAIModel, 0, len(response.Data)),
+		// OpenAI's list envelope is `"object":"list"`; clients that validate the
+		// schema drop the page when it is missing or empty.
+		Object: "list",
+		Data:   make([]OpenAIModel, 0, len(response.Data)),
 	}
 	for _, model := range response.Data {
 		openaiModel := OpenAIModel{
