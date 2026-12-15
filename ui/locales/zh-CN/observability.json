@@ -335,6 +335,9 @@
 			"modelFamily": "模型系列",
 			"servedByFallback": "实际供应商（回退）",
 			"servedModel": "实际模型",
+			"routingGroup": "路由组",
+			"requestedModel": "请求模型（路由组）",
+			"servedByRouting": "实际调用的模型",
 			"stopReason": "停止原因",
 			"parentRequestID": "父请求 ID",
 			"filterThisSession": "· 筛选此会话",
@@ -813,7 +816,9 @@
 				"maxCost": "最高费用 {{value}}"
 			}
 		},
-		"batchMixedModel": "混合"
+		"batchMixedModel": "混合",
+		"routingGroupLine": "路由组 {{group}} · 请求 {{requested}}",
+		"routingResolved": "请求模型 {{requested}} → 实际调用 {{served}}"
 	},
 	"relayLogs": {
 		"fields": {

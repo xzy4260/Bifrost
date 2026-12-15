@@ -12,7 +12,6 @@ export const CREATE_COMMANDS: readonly {
 	title: keyof typeof shellEn.commandPalette.create; // key under commandPalette.create
 	resource: RbacResource;
 }[] = [
-	{ id: "create:routing-rule", href: "/workspace/routing-rules", title: "routingRule", resource: RbacResource.RoutingRules },
 	{ id: "create:model-limit", href: "/workspace/model-limits", title: "modelLimit", resource: RbacResource.Governance },
 	{ id: "create:mcp-server", href: "/workspace/mcp-registry", title: "mcpServer", resource: RbacResource.MCPGateway },
 	{

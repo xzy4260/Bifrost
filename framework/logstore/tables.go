@@ -377,29 +377,29 @@ type Log struct {
 	VirtualKeyName          *string   `gorm:"type:varchar(255)" json:"virtual_key_name"`
 	RoutingEnginesUsedStr   *string   `gorm:"type:varchar(255);column:routing_engines_used" json:"-"`                             // Comma-separated routing engines
 	ToolCallNamesStr        *string   `gorm:"type:text;column:tool_call_names" json:"-"`                                          // Comma-separated distinct function names the response called. Not a payload field, so it stays on the row in hybrid mode and is filterable. Names are recorded regardless of content logging; arguments live in tool_calls and follow content policy.
-	RoutingRuleID           *string   `gorm:"type:varchar(255);index:idx_logs_routing_rule_ts,priority:1" json:"routing_rule_id"` // (routing_rule_id, timestamp) composite; replaces idx_logs_routing_rule_id
-	RoutingRuleName         *string   `gorm:"type:varchar(255)" json:"routing_rule_name"`
-	ModelRouterID           *string   `gorm:"type:varchar(64);index:idx_logs_model_router_id,where:model_router_id IS NOT NULL" json:"model_router_id,omitempty"`
-	ModelRouterName         *string   `gorm:"type:varchar(255)" json:"model_router_name,omitempty"`
-	ComplexityTier          *string   `gorm:"type:varchar(50);index:idx_logs_complexity_tier,where:complexity_tier IS NOT NULL" json:"complexity_tier,omitempty"`                                                               // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); NULL when no routing rule or model router demanded complexity. Partial index, matching its performanceIndexes entry
-	ComplexityMechanism     *string   `gorm:"type:varchar(50);index:idx_logs_complexity_mechanism,where:complexity_mechanism IS NOT NULL" json:"complexity_mechanism,omitempty"`                                                // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"). NULL means no routing rule or model router asked for a tier, so classification never ran. Partial index, matching its performanceIndexes entry
-	ComplexityScore         *float64  `gorm:"column:complexity_score" json:"complexity_score,omitempty"`                                                                                                                        // Raw complexity score behind the tier; unindexed (detail-view only)
+	RoutingRuleID           *string   `gorm:"type:varchar(255);index:idx_logs_routing_rule_ts,priority:1" json:"-"` // (routing_rule_id, timestamp) composite; replaces idx_logs_routing_rule_id
+	RoutingRuleName         *string   `gorm:"type:varchar(255)" json:"-"`
+	ModelRouterID           *string   `gorm:"type:varchar(64);index:idx_logs_model_router_id,where:model_router_id IS NOT NULL" json:"-"`
+	ModelRouterName         *string   `gorm:"type:varchar(255)" json:"-"`
+	ComplexityTier          *string   `gorm:"type:varchar(50);index:idx_logs_complexity_tier,where:complexity_tier IS NOT NULL" json:"-"`                                                               // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); NULL when no routing rule or model router demanded complexity. Partial index, matching its performanceIndexes entry
+	ComplexityMechanism     *string   `gorm:"type:varchar(50);index:idx_logs_complexity_mechanism,where:complexity_mechanism IS NOT NULL" json:"-"`                                                // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"). NULL means no routing rule or model router asked for a tier, so classification never ran. Partial index, matching its performanceIndexes entry
+	ComplexityScore         *float64  `gorm:"column:complexity_score" json:"-"`                                                                                                                        // Raw complexity score behind the tier; unindexed (detail-view only)
 	SessionID               *string   `gorm:"type:varchar(255);index:idx_logs_session_id,where:session_id IS NOT NULL;index:idx_logs_session_id_timestamp,priority:1,where:session_id IS NOT NULL" json:"session_id,omitempty"` // Raw opaque session identity resolved at ingress for key stickiness and log correlation
 	AgentCorrelationID      *string   `gorm:"type:varchar(255);index:idx_logs_agent_correlation_id,where:agent_correlation_id IS NOT NULL" json:"agent_correlation_id,omitempty"`                                               // Caller-supplied correlation identity from x-bf-agent-correlation-id
 	SelectedPromptName      *string   `gorm:"type:varchar(255)" json:"selected_prompt_name"`
 	SelectedPromptVersion   *string   `gorm:"type:varchar(64)" json:"selected_prompt_version"`
 	SelectedPromptID        *string   `gorm:"type:varchar(36)" json:"selected_prompt_id"`
-	UserID                  *string   `gorm:"type:varchar(255);index:idx_logs_user_ts,priority:1" json:"user_id"` // (user_id, timestamp) composite; replaces the single-column idx_logs_user_id
-	UserName                *string   `gorm:"type:varchar(255)" json:"user_name"`
-	UserEmail               *string   `gorm:"type:varchar(255)" json:"user_email,omitempty"`
-	TeamID                  *string   `gorm:"type:varchar(255);index:idx_logs_team_ts,priority:1" json:"team_id"` // (team_id, timestamp) composite; replaces the single-column idx_logs_team_id
-	TeamName                *string   `gorm:"type:varchar(255)" json:"team_name"`
-	CustomerID              *string   `gorm:"type:varchar(255);index:idx_logs_customer_ts,priority:1" json:"customer_id"` // (customer_id, timestamp) composite; replaces idx_logs_customer_id
-	CustomerName            *string   `gorm:"type:varchar(255)" json:"customer_name"`
-	BusinessUnitID          *string   `gorm:"type:varchar(255);index:idx_logs_business_unit_ts,priority:1" json:"business_unit_id"` // (business_unit_id, timestamp) composite; replaces idx_logs_business_unit_id
-	BusinessUnitName        *string   `gorm:"type:varchar(255)" json:"business_unit_name"`
-	ProjectID               *string   `gorm:"type:varchar(255);index:idx_logs_project_ts,priority:1" json:"project_id"` // (project_id, timestamp) composite; replaces idx_logs_project_id
-	ProjectName             *string   `gorm:"type:varchar(255)" json:"project_name"`
+	UserID                  *string   `gorm:"type:varchar(255);index:idx_logs_user_ts,priority:1" json:"-"` // (user_id, timestamp) composite; replaces the single-column idx_logs_user_id
+	UserName                *string   `gorm:"type:varchar(255)" json:"-"`
+	UserEmail               *string   `gorm:"type:varchar(255)" json:"-"`
+	TeamID                  *string   `gorm:"type:varchar(255);index:idx_logs_team_ts,priority:1" json:"-"` // (team_id, timestamp) composite; replaces the single-column idx_logs_team_id
+	TeamName                *string   `gorm:"type:varchar(255)" json:"-"`
+	CustomerID              *string   `gorm:"type:varchar(255);index:idx_logs_customer_ts,priority:1" json:"-"` // (customer_id, timestamp) composite; replaces idx_logs_customer_id
+	CustomerName            *string   `gorm:"type:varchar(255)" json:"-"`
+	BusinessUnitID          *string   `gorm:"type:varchar(255);index:idx_logs_business_unit_ts,priority:1" json:"-"` // (business_unit_id, timestamp) composite; replaces idx_logs_business_unit_id
+	BusinessUnitName        *string   `gorm:"type:varchar(255)" json:"-"`
+	ProjectID               *string   `gorm:"type:varchar(255);index:idx_logs_project_ts,priority:1" json:"-"` // (project_id, timestamp) composite; replaces idx_logs_project_id
+	ProjectName             *string   `gorm:"type:varchar(255)" json:"-"`
 	TeamIDs                 *string   `gorm:"type:text" json:"-"`
 	TeamNames               *string   `gorm:"type:text" json:"-"`
 	CustomerIDs             *string   `gorm:"type:text" json:"-"`
@@ -467,7 +467,7 @@ type Log struct {
 	RawResponse             string               `gorm:"type:text" json:"raw_response"`                                                              // Populated when `send-back-raw-response` is on
 	PassthroughRequestBody  string               `gorm:"type:text" json:"passthrough_request_body,omitempty"`                                        // Raw body for passthrough requests (UTF-8)
 	PassthroughResponseBody string               `gorm:"type:text" json:"passthrough_response_body,omitempty"`                                       // Raw body for passthrough responses (UTF-8)
-	RoutingEngineLogs       string               `gorm:"type:text" json:"routing_engine_logs,omitempty"`                                             // Formatted routing engine decision logs
+	RoutingEngineLogs       string               `gorm:"type:text" json:"-"`                                             // Formatted routing engine decision logs
 	PluginLogs              string               `gorm:"type:text" json:"plugin_logs,omitempty"`                                                     // JSON serialized plugin log entries grouped by plugin name
 	Metadata                *string              `gorm:"type:text" json:"-"`                                                                         // JSON serialized map[string]interface{}
 	IsLargePayloadRequest   bool                 `gorm:"default:false" json:"is_large_payload_request"`
@@ -546,7 +546,7 @@ type Log struct {
 	CreatedAt time.Time `gorm:"index;not null" json:"created_at"`
 
 	// Virtual fields for JSON output - these will be populated when needed
-	RoutingEnginesUsed          []string                                `gorm:"-" json:"routing_engines_used,omitempty"` // Virtual field deserialized from JSON
+	RoutingEnginesUsed          []string                                `gorm:"-" json:"-"` // Virtual field deserialized from JSON
 	ToolCallNames               []string                                `gorm:"-" json:"tool_call_names,omitempty"`      // Virtual field split from ToolCallNamesStr
 	InputHistoryParsed          []schemas.ChatMessage                   `gorm:"-" json:"input_history,omitempty"`
 	ResponsesInputHistoryParsed []schemas.ResponsesMessage              `gorm:"-" json:"responses_input_history,omitempty"`
@@ -600,7 +600,6 @@ type Log struct {
 	// Populated in handlers after find using the virtual key id and key id
 	VirtualKey  *tables.TableVirtualKey  `gorm:"-" json:"virtual_key,omitempty"`  // redacted
 	SelectedKey *schemas.Key             `gorm:"-" json:"selected_key,omitempty"` // redacted
-	RoutingRule *tables.TableRoutingRule `gorm:"-" json:"routing_rule,omitempty"` // redacted
 
 	// usageRebuiltFromColumns records that TokenUsageParsed came from the lossy
 	// denormalized-column rebuild in DeserializeFields rather than from a real

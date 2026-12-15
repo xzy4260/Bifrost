@@ -7,7 +7,7 @@ describe("deriveTitleFromPathname", () => {
 	});
 
 	it("splits hyphenated segments into words", () => {
-		expect(deriveTitleFromPathname("/workspace/routing-rules")).toBe("Routing Rules");
+		expect(deriveTitleFromPathname("/workspace/agent-logs")).toBe("Agent Logs");
 	});
 
 	it("shouts known acronyms", () => {
@@ -27,12 +27,13 @@ describe("deriveTitleFromPathname", () => {
 	// branches too: on these routes the derived fallback is not a blank title,
 	// it is a *different* one, so dropping to it is a silent mislabel.
 	it("cannot reproduce titles the slug does not contain", () => {
-		expect(deriveTitleFromPathname("/workspace/custom-pricing/overrides")).toBe("Overrides");
+		// The sidebar calls /workspace/observability "Connectors"; the slug cannot say so.
+		expect(deriveTitleFromPathname("/workspace/observability")).toBe("Observability Connectors");
 		expect(deriveTitleFromPathname("/workspace/model-limits")).toBe("Model Limits");
 	});
 
 	it("uses the override table for routes the slug mislabels", () => {
-		expect(deriveTitleFromPathname("/workspace/routing-rules/tree")).toBe("Routing Tree");
+		expect(deriveTitleFromPathname("/workspace/config")).toBe("Settings");
 		expect(deriveTitleFromPathname("/workspace/scim")).toBe("User Provisioning");
 		expect(deriveTitleFromPathname("/workspace/providers")).toBe("Model Providers");
 		expect(deriveTitleFromPathname("/workspace/governance/rbac")).toBe("Roles & Permissions");

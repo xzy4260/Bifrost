@@ -42,6 +42,7 @@ type CompletionHandler struct {
 	modelsManager ModelsManager
 	client        *bifrost.Bifrost
 	config        *lib.Config
+	routingModels func() []schemas.Model
 }
 
 // NewInferenceHandler creates a new completion handler instance
@@ -1043,11 +1044,43 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	}
 
 	h.config.ModelCatalog.EnrichListModelsResponse(resp)
+	if resp != nil && provider == "" && resp.NextPageToken == "" {
+		h.appendRoutingGroupModels(resp)
+	}
 	if resp != nil {
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
 	// Send successful response
 	SendJSON(ctx, resp)
+}
+
+// SetRoutingModelLister wires the routing groups that advertise their virtual
+// model names on /v1/models. Called once the routing plugin is registered, so a
+// plugin reload (which swaps the instance) is picked up through the closure.
+func (h *CompletionHandler) SetRoutingModelLister(lister func() []schemas.Model) {
+	h.routingModels = lister
+}
+
+// appendRoutingGroupModels adds enabled routing groups to a full model list,
+// skipping names that a real provider model already uses.
+func (h *CompletionHandler) appendRoutingGroupModels(resp *schemas.BifrostListModelsResponse) {
+	if h.routingModels == nil || resp == nil {
+		return
+	}
+	groups := h.routingModels()
+	if len(groups) == 0 {
+		return
+	}
+	existing := make(map[string]struct{}, len(resp.Data))
+	for _, model := range resp.Data {
+		existing[strings.ToLower(model.ID)] = struct{}{}
+	}
+	for _, model := range groups {
+		if _, ok := existing[strings.ToLower(model.ID)]; ok {
+			continue
+		}
+		resp.Data = append(resp.Data, model)
+	}
 }
 
 // modelRetrieve handles GET /v1/models/{model} - retrieve a single model's metadata

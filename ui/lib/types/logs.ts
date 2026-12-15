@@ -1,7 +1,6 @@
 // Types for the logs interface based on BifrostResponse schema
 
 import { DBKey, VirtualKey } from "./governance";
-import { RoutingRule } from "./routingRules";
 
 // Speech and Transcription types
 export interface VoiceConfig {
@@ -664,6 +663,13 @@ export interface RoutingCall {
 export interface RoutingMetadata {
 	// One entry per billable semantic embed or classifier call, including decision-model calls.
 	calls?: RoutingCall[];
+	// Present when the request named a routing group's virtual model. The model
+	// column shows the member that actually served; these name what was asked for.
+	route_group_id?: string;
+	route_group_name?: string;
+	requested_model?: string;
+	served_provider?: string;
+	served_model?: string;
 }
 
 // Error types
@@ -786,39 +792,12 @@ export interface LogEntry {
 	selected_prompt_id?: string; // Selected prompt ID (prompts plugin)
 	selected_prompt_name?: string; // Resolved prompt display name (prompts plugin)
 	selected_prompt_version?: string; // Resolved prompt version number as string (prompts plugin)
-	team_name?: string;
-	team_id?: string;
-	customer_name?: string;
-	customer_id?: string;
-	business_unit_id?: string;
-	business_unit_name?: string;
-	team_ids?: string[];
-	team_names?: string[];
-	customer_ids?: string[];
-	customer_names?: string[];
-	business_unit_ids?: string[];
-	business_unit_names?: string[];
-	project_id?: string;
-	project_name?: string;
-	user_id?: string;
-	user_name?: string;
-	user_email?: string;
 	virtual_key_id?: string;
 	virtual_key_name?: string;
-	routing_engines_used?: string[];
-	routing_rule_id?: string;
-	routing_rule_name?: string;
-	model_router_id?: string; // The model router that took the request after the routing rules
-	model_router_name?: string;
-	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no routing rule referenced complexity_tier
-	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no routing rule referenced complexity_tier
-	complexity_score?: number; // Classifier score: the semantic classifier's similarity to the nearest reference phrase
 	session_id?: string; // Raw opaque session ID resolved by Bifrost for key stickiness and request correlation
-	routing_engine_logs?: string; // Human-readable routing decision logs
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	selected_key?: DBKey;
 	virtual_key?: VirtualKey;
-	routing_rule?: RoutingRule;
 	input_history: ChatMessage[];
 	responses_input_history: ResponsesMessage[];
 	content_summary?: string;
@@ -921,15 +900,10 @@ export interface LogFilters {
 	parent_request_id?: string;
 	selected_key_ids?: string[];
 	virtual_key_ids?: string[];
-	routing_rule_ids?: string[];
-	model_router_ids?: string[]; // Requests a model router took
-	routing_engine_used?: string[]; // For filtering by routing engine (routing-rule, governance, loadbalancing)
 	status?: string[];
 	stop_reasons?: string[]; // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
 	tool_call_names?: string[]; // Requests whose response called any of these function names
 	guardrail_outcomes?: GuardrailOutcome[]; // Requests a guardrail blocked and/or flagged (detect-only)
-	complexity_tiers?: string[]; // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
-	complexity_mechanisms?: string[]; // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
 	agent_names?: string[]; // Registered Agents whose context IDs correlate the matching logs
 	session_id?: string; // Exact session ID used for key stickiness and request correlation
 	agent_correlation_id?: string; // Exact Agent correlation ID shared across related protocol activity
@@ -947,11 +921,6 @@ export interface LogFilters {
 	cache_hit_types?: string[]; // For filtering by local-cache hit type ("direct", "semantic")
 	content_search?: string;
 	metadata_filters?: Record<string, string[]>; // metadata key to accepted values: any value per key, every key
-	user_ids?: string[];
-	team_ids?: string[];
-	customer_ids?: string[];
-	business_unit_ids?: string[];
-	project_ids?: string[];
 	apps?: string[]; // Backend-detected client apps
 	user_agents?: string[]; // Raw User-Agent strings; kept for backward compatibility/debug filtering
 }

@@ -96,8 +96,7 @@ const NavItemView = ({
 	const isRouteMatch = (url: string) => {
 		// Exact-match base paths that have sibling tab routes nested under them, so the base
 		// tab isn't also highlighted when a child tab (e.g. /settings) is active.
-		if (url === "/workspace/custom-pricing" || url === "/workspace/adaptive-routing" || url === "/workspace/agent-gateway")
-			return pathname === url;
+		if (url === "/workspace/agent-gateway") return pathname === url;
 		// Avoid double-highlighting with "/workspace/mcp-registry/library"
 		if (url === "/workspace/mcp-registry") return !pathname.startsWith("/workspace/mcp-registry/library") && pathname.startsWith(url);
 		return pathname.startsWith(url);
@@ -381,7 +380,6 @@ export default function AppSidebar() {
 		REMIND_LATER_COOKIE,
 		ONBOARDING_CARD_DISMISSED_COOKIE,
 	]);
-	const isProductionSetupDismissed = !!cookies[PRODUCTION_SETUP_DISMISSED_COOKIE];
 	const isOnboardingCardDismissed = !!cookies[ONBOARDING_CARD_DISMISSED_COOKIE];
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	// OSS setup lock: true while dashboard auth is not configured, so management APIs
@@ -461,8 +459,7 @@ export default function AppSidebar() {
 	useEffect(() => {
 		const newExpandedItems = new Set<string>();
 		const isRouteMatch = (url: string) => {
-			if (url === "/workspace/custom-pricing" || url === "/workspace/adaptive-routing" || url === "/workspace/agent-gateway")
-				return pathname === url;
+			if (url === "/workspace/agent-gateway") return pathname === url;
 			return pathname.startsWith(url);
 		};
 		items.forEach((item) => {
@@ -590,8 +587,6 @@ export default function AppSidebar() {
 
 	const isActiveRoute = (url: string) => {
 		if (url === "/" && pathname === "/") return true;
-		// Avoid double-highlighting with "/workspace/custom-pricing/overrides"
-		if (url === "/workspace/custom-pricing") return pathname === url;
 		if (url !== "/" && pathname.startsWith(url)) {
 			if (url === "/workspace/config" && configExceptions.some((e) => pathname.startsWith(e))) {
 				return false;
@@ -681,35 +676,10 @@ export default function AppSidebar() {
 			});
 		}
 		// Only show after mounted to ensure cookie is properly hydrated and avoid flash
-		if (!IS_ENTERPRISE && mounted && !isProductionSetupDismissed) {
-			cards.push({
-				id: "production-setup",
-				title: t("promo.productionSetup.title"),
-				description: (
-					<>
-						{t("promo.productionSetup.body")}
-						<br />
-						<br />
-						{t("promo.productionSetup.bookPrefix")}{" "}
-						<a
-							href="https://calendly.com/maximai/bifrost-demo?utm_source=bfd_sdbr"
-							target="_blank"
-							className="text-primary font-medium underline"
-							rel="noopener noreferrer"
-						>
-							{t("promo.productionSetup.here")}
-						</a>
-						.
-					</>
-				),
-				dismissible: true,
-			});
-		}
 		return cards;
 	}, [
 		setupRequired,
 		coreConfig?.restart_required,
-		isProductionSetupDismissed,
 		mounted,
 		showOnboardingResumeCard,
 		onboardingSteps.length,

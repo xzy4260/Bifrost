@@ -95,13 +95,6 @@ type SkillVersionListQueryParams struct {
 	Search string // substring match on the version string (optional)
 }
 
-// RoutingRulesQueryParams holds pagination, filtering, and search parameters for routing rules queries.
-type RoutingRulesQueryParams struct {
-	Limit  int
-	Offset int
-	Search string
-}
-
 // WebhookEndpointsQueryParams holds pagination, filtering, and search
 // parameters for webhook endpoint queries.
 type WebhookEndpointsQueryParams struct {
@@ -362,33 +355,6 @@ type ConfigStore interface {
 	// Config CRUD
 	GetConfig(ctx context.Context, key string) (*tables.TableGovernanceConfig, error)
 	UpdateConfig(ctx context.Context, config *tables.TableGovernanceConfig, tx ...*gorm.DB) error
-	// GetComplexityAnalyzerConfig retrieves the persisted analyzer config, if configured.
-	GetComplexityAnalyzerConfig(ctx context.Context) (*ComplexityAnalyzerConfig, error)
-	// UpdateComplexityAnalyzerConfig persists the normalized analyzer config.
-	UpdateComplexityAnalyzerConfig(ctx context.Context, config *ComplexityAnalyzerConfig, tx ...*gorm.DB) error
-	// ResetComplexityAnalyzerConfig restores the tier boundaries and phrase lists from the
-	// supplied defaults, preserves every other section of the stored record, and returns what
-	// was persisted. Read and save share one transaction so a concurrent edit to a preserved
-	// section cannot be overwritten.
-	ResetComplexityAnalyzerConfig(ctx context.Context, defaults *ComplexityAnalyzerConfig) (*ComplexityAnalyzerConfig, error)
-
-	// Model routers CRUD.
-	GetModelRouters(ctx context.Context) ([]ModelRouter, error)
-	GetModelRouter(ctx context.Context, id string) (*ModelRouter, error)
-	CreateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
-	UpdateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
-	// EditModelRouter applies edit to the stored router under its row lock and
-	// saves what edit changed; see RDBConfigStore.EditModelRouter.
-	EditModelRouter(ctx context.Context, id string, edit func(*ModelRouter) (bool, error)) (*ModelRouter, error)
-	DeleteModelRouter(ctx context.Context, id string, tx ...*gorm.DB) error
-	ResetModelRouter(ctx context.Context, id string, defaults *ComplexityAnalyzerConfig) (*ModelRouter, error)
-	// SetModelRouterTargets replaces the model each tier of a saved router gets.
-	SetModelRouterTargets(ctx context.Context, routerID string, targets []tables.TableModelRouterTarget, tx ...*gorm.DB) error
-	// SetModelRouterRouting replaces which requests a saved router takes.
-	SetModelRouterRouting(ctx context.Context, routerID string, routing ModelRouterRouting, tx ...*gorm.DB) error
-	// SetModelRouterRoutings replaces several routers' routing in one
-	// transaction, checking priorities on the final state.
-	SetModelRouterRoutings(ctx context.Context, changes []ModelRouterRoutingChange, tx ...*gorm.DB) error
 
 	// Plugins CRUD
 	GetPlugins(ctx context.Context) ([]*tables.TablePlugin, error)
@@ -545,19 +511,18 @@ type ConfigStore interface {
 	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
 	UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error
 
-	// Routing Rules CRUD
-	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)
-	GetRoutingRulesByScope(ctx context.Context, scope string, scopeID string) ([]tables.TableRoutingRule, error)
-	GetRoutingRule(ctx context.Context, id string) (*tables.TableRoutingRule, error)
-	GetRedactedRoutingRules(ctx context.Context, ids []string) ([]tables.TableRoutingRule, error) // leave ids empty to get all
-	GetRoutingRulesPaginated(ctx context.Context, params RoutingRulesQueryParams) ([]tables.TableRoutingRule, int64, error)
-	CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error
-	UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error
-	// SyncRoutingRules applies a batch of creates and updates atomically, deferring the
-	// unique-priority-per-scope check until all rules are written so that a valid permutation
-	// (e.g. swapping two rules' priorities) succeeds despite a transient intermediate collision.
-	SyncRoutingRules(ctx context.Context, toAdd []tables.TableRoutingRule, toUpdate []tables.TableRoutingRule, tx ...*gorm.DB) error
-	DeleteRoutingRule(ctx context.Context, id string, tx ...*gorm.DB) error
+	// Routing groups and routes CRUD.
+	GetRoutingGroups(ctx context.Context) ([]tables.TableRoutingGroup, error)
+	GetRoutingGroup(ctx context.Context, id string) (*tables.TableRoutingGroup, error)
+	CreateRoutingGroup(ctx context.Context, group *tables.TableRoutingGroup, tx ...*gorm.DB) error
+	UpdateRoutingGroup(ctx context.Context, group *tables.TableRoutingGroup, tx ...*gorm.DB) error
+	DeleteRoutingGroup(ctx context.Context, id string, tx ...*gorm.DB) error
+	SetRoutingGroupEnabled(ctx context.Context, id string, enabled bool, tx ...*gorm.DB) error
+	GetRoutes(ctx context.Context) ([]tables.TableRoute, error)
+	GetRoute(ctx context.Context, id string) (*tables.TableRoute, error)
+	CreateRoute(ctx context.Context, route *tables.TableRoute, tx ...*gorm.DB) error
+	UpdateRoute(ctx context.Context, route *tables.TableRoute, tx ...*gorm.DB) error
+	DeleteRoute(ctx context.Context, id string, tx ...*gorm.DB) error
 
 	// Model config CRUD
 	// GetModelConfigs reads every model config with no row-visibility scope. It serves internal
@@ -1122,13 +1087,6 @@ type ConfigStore interface {
 	GetLatestSidekiqJobByKind(ctx context.Context, kind string) (*tables.TableSidekiqJob, error)
 	ListSidekiqJobs(ctx context.Context, terminalSince time.Time, limit int, quietKinds []string) ([]tables.TableSidekiqJob, error)
 	MarkStaleSidekiqJobsFailed(ctx context.Context, staleBefore time.Time) (int64, error)
-
-	// Phrase-suggestion schedule state: the next run of a router's schedule,
-	// claimed by one node when due. On the interface rather than read off the
-	// concrete store, so a store that wraps it keeps the shared schedule.
-	GetComplexitySuggestionSchedule(ctx context.Context, routerID string) (*tables.TableComplexitySuggestionSchedule, error)
-	SetComplexitySuggestionSchedule(ctx context.Context, routerID, scheduleHash string, nextRunAt time.Time, readVersion *int64) (bool, error)
-	ClaimComplexitySuggestionRun(ctx context.Context, routerID string, version int64, dueAt, nextRunAt time.Time, runID string) (bool, error)
 
 	// Batch jobs - mutable coordination state for delayed batch accounting
 	UpsertProviderJob(ctx context.Context, job *tables.TableProviderJob) error

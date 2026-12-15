@@ -11,7 +11,7 @@ import {
 	UpdateProviderRequest,
 	UpdateProviderKeyRequest,
 } from "@/lib/types/config";
-import { DBKey, PricingOverrideMatchType, PricingOverridePatch, PricingOverrideScopeKind } from "@/lib/types/governance";
+import { DBKey } from "@/lib/types/governance";
 import { baseApi } from "./baseApi";
 
 function sortProviders(a: ModelProvider, b: ModelProvider) {
@@ -55,46 +55,15 @@ export interface ModelDetails {
 	architecture?: unknown;
 	additional_attributes?: Record<string, string>;
 	accessible_by_keys?: string[];
-	// Post-override value of each displayed cost, present only for the fields
-	// the applied override actually changes — render those struck through.
-	overridden_pricing?: ModelOverriddenPricing;
-	// Which override produced overridden_pricing.
-	applied_override_id?: string;
-	// Every override matching this model, including virtual-key/user/provider-key
-	// scoped ones that do NOT affect overridden_pricing (shown informationally).
-	// Resolve against ListModelDetailsResponse.pricing_overrides.
-	pricing_override_ids?: string[];
-}
-
-export interface ModelOverriddenPricing {
-	input_cost_per_token?: number;
-	output_cost_per_token?: number;
-	cache_creation_input_token_cost?: number;
-	cache_read_input_token_cost?: number;
-}
-
-// ModelPricingOverrideSummary mirrors PricingOverride but carries the patch
-// already parsed — /api/models/details returns an object where the governance
-// API returns a JSON string.
-export interface ModelPricingOverrideSummary {
-	id: string;
-	name: string;
-	scope_kind: PricingOverrideScopeKind;
-	user_id?: string;
-	virtual_key_id?: string;
-	provider_id?: string;
-	provider_key_id?: string;
-	match_type: PricingOverrideMatchType;
-	pattern: string;
-	request_types?: string[];
-	patch: PricingOverridePatch;
+	// Present when the row is a routing group's virtual model rather than a
+	// catalog entry: the group owns it, so the catalog refuses to edit or delete it.
+	route_group_id?: string;
+	route_group_name?: string;
 }
 
 export interface ListModelDetailsResponse {
 	models: ModelDetails[];
 	total: number;
-	// Overrides referenced by any row, keyed by ID and deduplicated.
-	pricing_overrides?: Record<string, ModelPricingOverrideSummary>;
 }
 
 // ModelPricingAttributesEntry is the body element for PUT /api/models/catalog.
@@ -109,85 +78,6 @@ export interface ModelPricingAttributesEntry {
 	mode?: string;
 	context_length?: number;
 	max_output_tokens?: number;
-}
-
-// Datasheet editor (/api/models/datasheet). A datasheet override is the
-// user's edit of one synced entry; the server re-applies it after every
-// datasheet sync, so upstream updates never undo it.
-export interface DatasheetPricingRow {
-	model: string;
-	provider: string;
-	mode: string;
-	base_model?: string;
-	context_length?: number;
-	max_input_tokens?: number;
-	max_output_tokens?: number;
-	is_deprecated?: boolean;
-	input_cost_per_token?: number;
-	output_cost_per_token?: number;
-	[key: string]: unknown;
-}
-
-export interface DatasheetOverride {
-	id: string;
-	provider: string;
-	model: string;
-	// Empty applies the pricing patch to every mode of the model.
-	mode: string;
-	is_custom: boolean;
-	pricing_patch?: Record<string, unknown>;
-	params_patch?: Record<string, unknown>;
-	// Upstream value of each patched key when the override was saved.
-	baseline?: { pricing?: Record<string, unknown>; params?: Record<string, unknown> };
-	config_hash?: string;
-	created_at: string;
-	updated_at: string;
-}
-
-export interface DatasheetEntry {
-	provider: string;
-	model: string;
-	mode: string;
-	is_custom: boolean;
-	upstream: DatasheetPricingRow | null;
-	effective: DatasheetPricingRow | null;
-	overrides?: DatasheetOverride[];
-	// Patched fields whose upstream value changed since the save, as "pricing.<key>" or "params.<key>".
-	drifted_fields?: string[];
-}
-
-export interface DatasheetEntryDetail extends DatasheetEntry {
-	upstream_params?: Record<string, unknown>;
-	effective_params?: Record<string, unknown>;
-}
-
-export interface ListDatasheetEntriesResponse {
-	entries: DatasheetEntry[];
-	count: number;
-	total_count: number;
-	limit: number;
-	offset: number;
-}
-
-export interface GetDatasheetEntriesRequest {
-	query?: string;
-	provider?: string;
-	overridden_only?: boolean;
-	limit?: number;
-	offset?: number;
-}
-
-export interface DatasheetEntryTarget {
-	provider: string;
-	model: string;
-	mode: string;
-}
-
-// An empty pricing_patch and params_patch on a non-custom target removes its override.
-export interface SaveDatasheetOverrideRequest extends DatasheetEntryTarget {
-	is_custom?: boolean;
-	pricing_patch?: Record<string, unknown>;
-	params_patch?: Record<string, unknown>;
 }
 
 export interface GetModelsRequest {
@@ -414,9 +304,9 @@ export const providersApi = baseApi.injectEndpoints({
 							const index = draft.findIndex((k) => k.key_id === keyId);
 							if (index !== -1) {
 								// `enabled` has to ride along: callers filter providers on it
-								// (the complexity router only offers providers with a serving
-								// key), so dropping it leaves a toggled key looking unchanged
-								// here until the next full refetch.
+								// (only providers with a serving key are offered), so dropping
+								// it leaves a toggled key looking unchanged here until the next
+								// full refetch.
 								draft[index] = {
 									...draft[index],
 									name: updatedKey.name,
@@ -503,9 +393,8 @@ export const providersApi = baseApi.injectEndpoints({
 			// The provider's own key rows come back in the response and are
 			// patched in below. "DBKeys" covers getAllKeys, whose DBKey.models is
 			// the same per-key model list a refresh rewrites; without it the
-			// routing-rule, pricing-override and virtual-key pickers keep showing
-			// the pre-refresh models, since a query only refetches on a tag it
-			// provides itself.
+			// virtual-key pickers keep showing the pre-refresh models, since a
+			// query only refetches on a tag it provides itself.
 			invalidatesTags: ["Models", "DBKeys"],
 			async onQueryStarted(provider, { dispatch, queryFulfilled }) {
 				try {
@@ -578,7 +467,7 @@ export const providersApi = baseApi.injectEndpoints({
 
 		// Get model parameters (parameters, capabilities) from local API
 		// Falls back to default parameters if the API returns an error (e.g. model not found)
-		// Tagged Datasheet: a datasheet override changes the parameters it returns.
+		// Tagged Datasheet: model parameters are read from the synced datasheet.
 		getModelParameters: builder.query<ModelDatasheetResponse, string>({
 			queryFn: async (model, _queryApi, _extraOptions, baseQuery) => {
 				const result = await baseQuery(`/models/parameters?model=${encodeURIComponent(model)}`);
@@ -650,46 +539,6 @@ export const providersApi = baseApi.injectEndpoints({
 			}),
 			invalidatesTags: ["Models"],
 		}),
-
-		getDatasheetEntries: builder.query<ListDatasheetEntriesResponse, GetDatasheetEntriesRequest>({
-			query: ({ query, provider, overridden_only, limit, offset }) => ({
-				url: "/models/datasheet",
-				params: {
-					...(query && { query }),
-					...(provider && { provider }),
-					...(overridden_only && { overridden_only: true }),
-					...(limit !== undefined && { limit }),
-					...(offset !== undefined && { offset }),
-				},
-			}),
-			providesTags: ["Datasheet"],
-		}),
-
-		getDatasheetEntry: builder.query<DatasheetEntryDetail, DatasheetEntryTarget>({
-			query: ({ provider, model, mode }) => ({
-				url: "/models/datasheet/entry",
-				params: { provider, model, mode },
-			}),
-			providesTags: ["Datasheet"],
-		}),
-
-		// Overrides change effective prices and limits everywhere models are listed.
-		saveDatasheetOverride: builder.mutation<{ message: string; override: DatasheetOverride | null }, SaveDatasheetOverrideRequest>({
-			query: (body) => ({
-				url: "/models/datasheet/overrides",
-				method: "PUT",
-				body,
-			}),
-			invalidatesTags: ["Datasheet", "Models"],
-		}),
-
-		deleteDatasheetOverride: builder.mutation<{ message: string }, string>({
-			query: (id) => ({
-				url: `/models/datasheet/overrides/${encodeURIComponent(id)}`,
-				method: "DELETE",
-			}),
-			invalidatesTags: ["Datasheet", "Models"],
-		}),
 	}),
 });
 
@@ -723,8 +572,4 @@ export const {
 	useDeleteModelCatalogEntryMutation,
 	useStartGithubCopilotSignInMutation,
 	usePollGithubCopilotSignInMutation,
-	useGetDatasheetEntriesQuery,
-	useGetDatasheetEntryQuery,
-	useSaveDatasheetOverrideMutation,
-	useDeleteDatasheetOverrideMutation,
 } = providersApi;

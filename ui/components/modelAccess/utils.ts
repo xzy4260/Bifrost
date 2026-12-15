@@ -1,5 +1,4 @@
 import i18n from "@/lib/i18n";
-import { validateRegexPattern } from "@/lib/utils/celConverterRouting";
 
 /**
  * Model access is one list (`allowed_models` / `blacklisted_models` / `models`)
@@ -87,6 +86,30 @@ function toJsSyntax(pattern: string): string {
 		.replace(GO_FLAG_GROUP, (match: string, end?: string) => (end === ":" ? "(?:" : end === ")" ? "" : match));
 }
 const NAMED_BACKREF = /(?:^|[^\\])(?:\\\\)*\\k</;
+
+// RE2-incompatible constructs; the gateway matches these patterns as RE2.
+const RE2_UNSUPPORTED = ["(?<=", "(?<!", "(?=", "(?!"];
+const RE2_BACKREF = /\\[0-9]+/;
+
+/**
+ * Checks a pattern is valid and RE2-compatible: no lookarounds or numeric
+ * backreferences, and it parses as a regex. Returns null when valid.
+ */
+function validateRegexPattern(pattern: string): string | null {
+	if (!pattern || typeof pattern !== "string") return null;
+	if (RE2_UNSUPPORTED.some((construct) => pattern.includes(construct))) {
+		return "RE2 incompatible: lookarounds are not supported";
+	}
+	if (RE2_BACKREF.test(pattern)) {
+		return "RE2 incompatible: numeric backreferences (e.g. \\1, \\2) are not supported";
+	}
+	try {
+		new RegExp(pattern);
+		return null;
+	} catch (error: unknown) {
+		return `Invalid regex: ${error instanceof Error ? error.message : "Invalid regex pattern"}`;
+	}
+}
 
 export function isWildcardEntry(entry: string): boolean {
 	return entry === MODEL_WILDCARD;

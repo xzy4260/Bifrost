@@ -900,25 +900,25 @@ type ListModelsResponse struct {
 
 // ModelDetailsResponse represents a model with capability metadata.
 type ModelDetailsResponse struct {
-	Name                 string                `json:"name"`
-	Provider             string                `json:"provider"`
-	ContextLength        *int                  `json:"context_length,omitempty"`
-	MaxInputTokens       *int                  `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens      *int                  `json:"max_output_tokens,omitempty"`
+	Name            string `json:"name"`
+	Provider        string `json:"provider"`
+	ContextLength   *int   `json:"context_length,omitempty"`
+	MaxInputTokens  *int   `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int   `json:"max_output_tokens,omitempty"`
 	// OriginalContextLength / OriginalMaxOutputTokens are what the provider
 	// itself reported on its last list-models call. The UI offers a "restore"
 	// action only when an override differs from one of these, so they are absent
 	// whenever the provider said nothing.
-	OriginalContextLength   *int `json:"original_context_length,omitempty"`
-	OriginalMaxOutputTokens *int `json:"original_max_output_tokens,omitempty"`
-	InputCostPerToken    *float64              `json:"input_cost_per_token,omitempty"`
-	OutputCostPerToken   *float64              `json:"output_cost_per_token,omitempty"`
-	CacheWriteCost       *float64              `json:"cache_creation_input_token_cost,omitempty"`
-	CacheReadCost        *float64              `json:"cache_read_input_token_cost,omitempty"`
-	Architecture         *schemas.Architecture `json:"architecture,omitempty"`
-	IsDeprecated         bool                  `json:"is_deprecated,omitempty"`
-	AdditionalAttributes map[string]string     `json:"additional_attributes,omitempty"`
-	AccessibleByKeys     []string              `json:"accessible_by_keys,omitempty"`
+	OriginalContextLength   *int                  `json:"original_context_length,omitempty"`
+	OriginalMaxOutputTokens *int                  `json:"original_max_output_tokens,omitempty"`
+	InputCostPerToken       *float64              `json:"input_cost_per_token,omitempty"`
+	OutputCostPerToken      *float64              `json:"output_cost_per_token,omitempty"`
+	CacheWriteCost          *float64              `json:"cache_creation_input_token_cost,omitempty"`
+	CacheReadCost           *float64              `json:"cache_read_input_token_cost,omitempty"`
+	Architecture            *schemas.Architecture `json:"architecture,omitempty"`
+	IsDeprecated            bool                  `json:"is_deprecated,omitempty"`
+	AdditionalAttributes    map[string]string     `json:"additional_attributes,omitempty"`
+	AccessibleByKeys        []string              `json:"accessible_by_keys,omitempty"`
 
 	// OverriddenPricing carries the post-override value of each cost field the
 	// UI displays, and only for fields the applied override actually changes —
@@ -932,6 +932,12 @@ type ModelDetailsResponse struct {
 	// OverriddenPricing and are shown informationally. Resolve against
 	// ListModelDetailsResponse.PricingOverrides.
 	PricingOverrideIDs []string `json:"pricing_override_ids,omitempty"`
+
+	// RouteGroupID / RouteGroupName mark a row that is a routing group's virtual
+	// model rather than a catalog entry. The group owns the row: it is edited and
+	// deleted from the routing-groups page, never as catalog pricing metadata.
+	RouteGroupID   string `json:"route_group_id,omitempty"`
+	RouteGroupName string `json:"route_group_name,omitempty"`
 }
 
 // ModelOverriddenPricing carries the post-override value of each displayed
@@ -1178,6 +1184,22 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		responseModels = append(responseModels, details)
 	}
 
+	// Routing groups advertise their virtual model names through the catalog too:
+	// they are callable model names, and the catalog page is where they are looked
+	// up. They are not catalog rows, so they are merged into the first page only
+	// and counted into the total, keeping later pages consistent.
+	if query.Offset == 0 {
+		routingModels, err := h.routingGroupCatalogModels(ctx, query)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to list routing groups: %v", err))
+			return
+		}
+		if len(routingModels) > 0 {
+			responseModels = append(routingModels, responseModels...)
+			total += len(routingModels)
+		}
+	}
+
 	response := ListModelDetailsResponse{
 		Models: responseModels,
 		Total:  total,
@@ -1186,6 +1208,52 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		response.PricingOverrides = overrideIndex
 	}
 	SendJSON(ctx, response)
+}
+
+// routingGroupProvider is the provider label catalog rows carry for a routing
+// group's virtual model. It matches the owner the routing plugin stamps on
+// /v1/models, so both listings name the same thing.
+const routingGroupProvider = "bifrost-routing"
+
+// routingGroupCatalogModels lists enabled routing groups as catalog rows. The
+// listing is filtered like a catalog row would be: by model-name substring and
+// by provider. Filters that describe catalog pricing metadata (key scoping,
+// missing context/output) skip the merge entirely, since a group is neither.
+func (h *ProviderHandler) routingGroupCatalogModels(ctx *fasthttp.RequestCtx, query modelListQuery) ([]ModelDetailsResponse, error) {
+	if h.dbStore == nil || len(query.KeyIDs) > 0 || query.HasVKFilter || query.MissingContextWindow || query.MissingMaxOutput {
+		return nil, nil
+	}
+	if query.Provider != "" && string(query.Provider) != routingGroupProvider {
+		return nil, nil
+	}
+	groups, err := h.dbStore.GetRoutingGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	search := strings.ToLower(strings.TrimSpace(query.Query))
+	rows := make([]ModelDetailsResponse, 0, len(groups))
+	for _, group := range groups {
+		if !group.Enabled {
+			continue
+		}
+		if search != "" && !strings.Contains(strings.ToLower(group.ModelName), search) {
+			continue
+		}
+		attributes := map[string]string{}
+		if group.Description != "" {
+			attributes["description"] = group.Description
+		}
+		rows = append(rows, ModelDetailsResponse{
+			Name:                 group.ModelName,
+			Provider:             routingGroupProvider,
+			ContextLength:        group.ModelContext,
+			MaxOutputTokens:      group.MaxOutputTokens,
+			AdditionalAttributes: attributes,
+			RouteGroupID:         group.ID,
+			RouteGroupName:       group.Name,
+		})
+	}
+	return rows, nil
 }
 
 // catalogHiddenAttribute marks a catalog row the operator removed from service.

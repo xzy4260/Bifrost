@@ -5,8 +5,8 @@ package schemas
 // BifrostRoutingMetadata is the request-scoped accounting handoff for internal
 // calls made by the routing plugin: a semantic classification embed, an llm
 // classifier chat completion, a decision-model call, or a semantic embed followed by
-// one configured classifier fallback. It is not general routing-decision
-// metadata such as the selected tier, rule, provider, or model.
+// one configured classifier fallback. It also carries the routing-group decision
+// (requested virtual model and the member that served it) so logs can show both.
 //
 // Classification runs once in PreRequestHook, before provider execution, while
 // PostLLMHook runs for every retry and configured fallback. The routing plugin
@@ -23,14 +23,22 @@ package schemas
 // request-scoped sidecar state stays on the context, matching cache and
 // guardrail metadata handling.
 
-// Clone returns an owned snapshot of routing-classification metadata.
+// Clone returns an owned snapshot of routing metadata.
 func (d *BifrostRoutingMetadata) Clone() *BifrostRoutingMetadata {
-	if d == nil || len(d.Calls) == 0 {
+	if d == nil || d.empty() {
 		return nil
 	}
 	clone := &BifrostRoutingMetadata{
-		Calls: make([]BifrostRoutingCall, len(d.Calls)),
+		RouteGroupID:   d.RouteGroupID,
+		RouteGroupName: d.RouteGroupName,
+		RequestedModel: d.RequestedModel,
+		ServedProvider: d.ServedProvider,
+		ServedModel:    d.ServedModel,
 	}
+	if len(d.Calls) == 0 {
+		return clone
+	}
+	clone.Calls = make([]BifrostRoutingCall, len(d.Calls))
 	for index, call := range d.Calls {
 		clone.Calls[index] = call
 		clone.Calls[index].ProviderUsed = cloneString(call.ProviderUsed)
@@ -41,13 +49,20 @@ func (d *BifrostRoutingMetadata) Clone() *BifrostRoutingMetadata {
 	return clone
 }
 
-// RoutingMetadataFromContext returns routing-classification metadata stored on ctx.
+// empty reports whether the metadata carries nothing worth persisting: neither
+// a classified call nor a routing-group decision.
+func (d *BifrostRoutingMetadata) empty() bool {
+	return len(d.Calls) == 0 && d.RouteGroupID == "" && d.RouteGroupName == "" && d.RequestedModel == "" &&
+		d.ServedProvider == "" && d.ServedModel == ""
+}
+
+// RoutingMetadataFromContext returns routing metadata stored on ctx.
 func RoutingMetadataFromContext(ctx *BifrostContext) (*BifrostRoutingMetadata, bool) {
 	if ctx == nil {
 		return nil, false
 	}
 	metadata, ok := ctx.Value(BifrostContextKeyRoutingMetadata).(*BifrostRoutingMetadata)
-	if !ok || metadata == nil || len(metadata.Calls) == 0 {
+	if !ok || metadata == nil || metadata.empty() {
 		return nil, false
 	}
 	return metadata.Clone(), true

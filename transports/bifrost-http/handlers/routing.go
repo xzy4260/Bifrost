@@ -1,115 +1,54 @@
 // Package handlers provides HTTP request handlers for the Bifrost HTTP transport.
-// This file contains the routing rule CRUD endpoints and the complexity analyzer
-// configuration endpoints that back the complexity_tier routing variable.
+// This file contains the routing-group and route CRUD endpoints plus the
+// read-only overview/health/test endpoints of the routing engine.
 package handlers
 
 import (
-	"bytes"
+	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
 	"github.com/google/uuid"
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
-	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
-	"github.com/maximhq/bifrost/plugins/routing/rules"
+	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
-// ErrRoutingPluginUnavailable marks a RoutingManager call that failed because the routing
-// plugin could not be reached at all, rather than because the caller's payload was bad.
-// Implementations must wrap it so handlers can tell the two apart: the payload-rejection
-// case is the client's to fix and answers 400, while an unreachable plugin is a server
-// misconfiguration that would otherwise be reported as an invalid configuration.
+// ErrRoutingPluginUnavailable marks a RoutingManager call that could not reach
+// the routing plugin. Writes still succeed in the config store; the runtime
+// refresh is what is skipped.
 var ErrRoutingPluginUnavailable = errors.New("routing plugin unavailable")
 
-// RoutingManager applies routing-rule and complexity-analyzer edits to the running plugin.
-// Writes land in the config store first; these calls refresh the in-memory state that
-// request evaluation reads, so an edit takes effect without a restart.
+// RoutingManager applies routing-group and route edits to the running plugin
+// and answers the read-only dashboard queries.
 type RoutingManager interface {
-	ReloadRoutingRule(ctx context.Context, id string) error
-	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
-	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static
-	// JSON validation cannot prove, such as an external VectorStore being
-	// configured for semantic.vector_store "vector_store" mode.
-	ValidateComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
-	// GetComplexitySemanticStatus returns the non-persisted readiness of
-	// semantic complexity routing so configuration clients can distinguish
-	// saved from ready.
-	GetComplexitySemanticStatus(ctx context.Context) (complexity.SemanticStatusInfo, error)
-	// RetryComplexitySemanticWarmup restarts a failed semantic warmup using the
-	// saved analyzer configuration. It returns false when no retry was started.
-	RetryComplexitySemanticWarmup(ctx context.Context) (complexity.SemanticStatusInfo, bool, error)
-	// GetComplexityLLMStatus returns the llm fallback classifier's readiness.
-	GetComplexityLLMStatus(ctx context.Context) (complexity.LLMStatusInfo, error)
-	// ListComplexityGenerations reports the exemplar generations the vector
-	// store holds. Retired ones are not reclaimed on a shared external store, so
-	// this is the only way to see what has accumulated.
-	ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error)
-	// DeleteComplexityGeneration removes one retired generation.
-	DeleteComplexityGeneration(ctx context.Context, namespace string) error
-	// ReloadModelRouter serves a saved model router.
-	ReloadModelRouter(ctx context.Context, id string) error
-	// ReloadModelRouterTargets serves a saved router's targets, leaving its
-	// classifiers as they are.
-	ReloadModelRouterTargets(ctx context.Context, id string) error
-	// ReloadModelRouterRouting serves a saved router's routing, leaving its
-	// classifiers and targets as they are.
-	ReloadModelRouterRouting(ctx context.Context, id string) error
-	// RemoveModelRouter stops serving a deleted router.
-	RemoveModelRouter(ctx context.Context, id string) error
-	// GetModelRouterStatus reports one router's classifier readiness;
-	// configstore.ErrNotFound for a router not served.
-	GetModelRouterStatus(ctx context.Context, id string) (complexity.SemanticStatusInfo, complexity.LLMStatusInfo, error)
-	// RetryModelRouterWarmup restarts one router's failed semantic warmup;
-	// configstore.ErrNotFound for a router not served.
-	RetryModelRouterWarmup(ctx context.Context, id string) (complexity.SemanticStatusInfo, bool, error)
+	ReloadRoutingGroup(ctx context.Context, id string) error
+	RemoveRoutingGroup(ctx context.Context, id string) error
+	ReloadRoute(ctx context.Context, id string) error
+	RemoveRoute(ctx context.Context, id string) error
+	RoutingOverview(limit int) routing.Overview
+	RoutingMemberHealth() []routing.MemberHealth
+	RoutingChanges() <-chan struct{}
+	RoutingTestMatch(model, provider, virtualKeyID string) routing.RouteTestResult
+	RoutingModelNameTaken(modelName, excludeGroupID string) bool
 }
 
-// complexityStatusResponse is the analyzer status payload. SemanticStatusInfo is
-// embedded rather than nested so every field clients already read stays at the
-// top level; session_store and llm are additive and omitted when absent.
-type complexityStatusResponse struct {
-	complexity.SemanticStatusInfo
-	LLM *complexity.LLMStatusInfo `json:"llm,omitempty"`
-	// LLMDefaultPrompt is the shipped classification guidance, served so the
-	// UI can seed its prompt editor and offer a reset without holding a copy
-	// that drifts from the gateway's. It is the editable half only; the fixed
-	// tier-name reinforcement is appended server-side and never exposed.
-	LLMDefaultPrompt string `json:"llm_default_prompt,omitempty"`
-	// DecisionDefaults is the shipped decision-model per-tier criteria, served for the same
-	// reason as LLMDefaultPrompt. The fixed question, decision rule, and
-	// context rule are never exposed because they are not editable.
-	DecisionDefaults configstore.ComplexityDecisionGuidanceDefaults `json:"decision_defaults"`
-	// SuggestionDefaultInstructions is the shipped phrase-suggestion
-	// instructions, served for the same reason: the editable half only.
-	SuggestionDefaultInstructions     string                                                `json:"suggestion_default_instructions"`
-	SuggestionDefaultTierInstructions string                                                `json:"suggestion_default_tier_instructions"`       // shipped tier-step question
-	SuggestionDefaultTierPrompt       string                                                `json:"suggestion_default_tier_prompt,omitempty"`   // see getModelRouterStatus
-	SuggestionDefaultTierCriteria     map[string]configstore.ComplexityDecisionTierDefaults `json:"suggestion_default_tier_criteria,omitempty"` // see getModelRouterStatus
-}
-
-// RoutingHandler manages HTTP requests for routing rules and complexity analyzer config.
+// RoutingHandler manages the routing API.
 type RoutingHandler struct {
-	configStore    configstore.ConfigStore
-	routingManager RoutingManager
+	manager     RoutingManager
+	configStore configstore.ConfigStore
 }
 
-// NewRoutingHandler creates a routing handler. Both the manager and the config store are
-// required: rules are persisted in the store and applied through the manager.
+// NewRoutingHandler creates a routing handler.
 func NewRoutingHandler(manager RoutingManager, configStore configstore.ConfigStore) (*RoutingHandler, error) {
 	if manager == nil {
 		return nil, fmt.Errorf("routing manager is required")
@@ -117,876 +56,613 @@ func NewRoutingHandler(manager RoutingManager, configStore configstore.ConfigSto
 	if configStore == nil {
 		return nil, fmt.Errorf("config store is required")
 	}
-	return &RoutingHandler{
-		routingManager: manager,
-		configStore:    configStore,
-	}, nil
+	return &RoutingHandler{manager: manager, configStore: configStore}, nil
 }
 
-// RegisterRoutes registers the routing rule and complexity analyzer routes.
-//
-// Every endpoint is served on two paths: the canonical /api/routing/* path, and the
-// /api/governance/* path it shipped under while routing rules lived inside the governance
-// plugin. The second registration exists purely for backwards compatibility with clients
-// and scripts written against the original paths, so those keep working unchanged; new
-// callers should use /api/routing.
+// MemberPayload is one member in a create/update request.
+type MemberPayload struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Weight   int    `json:"weight"`
+	Position int    `json:"position"`
+	Enabled  *bool  `json:"enabled,omitempty"`
+	// KeyIDs limits the member to specific provider keys; empty uses them all.
+	KeyIDs []string `json:"key_ids,omitempty"`
+}
+
+// CreateRoutingGroupRequest is the body of POST /api/routing/groups.
+type CreateRoutingGroupRequest struct {
+	Name              string `json:"name"`
+	ModelName         string `json:"model_name"`
+	Description       string `json:"description"`
+	Strategy          string `json:"strategy"`
+	StickyEnabled     *bool  `json:"sticky_enabled,omitempty"`
+	StickyTTLSeconds  *int   `json:"sticky_ttl_seconds,omitempty"`
+	StickyHeader      string `json:"sticky_header"`
+	StickyFingerprint *bool  `json:"sticky_fingerprint,omitempty"`
+	Enabled           *bool  `json:"enabled,omitempty"`
+	// ModelContext is the context window advertised for the group's virtual
+	// model. Omitted or null leaves it unset.
+	ModelContext *int `json:"model_context,omitempty"`
+	// MaxOutputTokens is the output ceiling advertised for the group's virtual
+	// model. Omitted or null leaves it unset.
+	MaxOutputTokens *int            `json:"max_output_tokens,omitempty"`
+	Members         []MemberPayload `json:"members"`
+}
+
+// UpdateRoutingGroupRequest is the body of PUT /api/routing/groups/:id.
+type UpdateRoutingGroupRequest = CreateRoutingGroupRequest
+
+// CreateRouteRequest is the body of POST /api/routing/routes.
+type CreateRouteRequest struct {
+	Name              string  `json:"name"`
+	Priority          int     `json:"priority"`
+	Position          int     `json:"position"`
+	Enabled           *bool   `json:"enabled,omitempty"`
+	MatchModel        string  `json:"match_model"`
+	MatchProvider     *string `json:"match_provider,omitempty"`
+	MatchVirtualKeyID *string `json:"match_virtual_key_id,omitempty"`
+	TargetGroupID     string  `json:"target_group_id"`
+}
+
+// UpdateRouteRequest is the body of PUT /api/routing/routes/:id.
+type UpdateRouteRequest = CreateRouteRequest
+
+// RegisterRoutes registers every routing endpoint.
 func (h *RoutingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
-	// Both paths are registered with the same wrapped handler value, so the backwards
-	// compatible path can never drift from the canonical one in behavior or middleware.
-	register := func(method string, canonical string, legacy string, handler fasthttp.RequestHandler) {
-		wrapped := lib.ChainMiddlewares(handler, middlewares...)
-		r.Handle(method, canonical, wrapped)
-		r.Handle(method, legacy, wrapped)
+	wrap := func(handler fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return lib.ChainMiddlewares(handler, middlewares...)
 	}
 
-	register(fasthttp.MethodGet, "/api/routing/rules", "/api/governance/routing-rules", h.getRoutingRules)
-	register(fasthttp.MethodPost, "/api/routing/rules", "/api/governance/routing-rules", h.createRoutingRule)
-	register(fasthttp.MethodGet, "/api/routing/rules/{rule_id}", "/api/governance/routing-rules/{rule_id}", h.getRoutingRule)
-	register(fasthttp.MethodPut, "/api/routing/rules/{rule_id}", "/api/governance/routing-rules/{rule_id}", h.updateRoutingRule)
-	register(fasthttp.MethodDelete, "/api/routing/rules/{rule_id}", "/api/governance/routing-rules/{rule_id}", h.deleteRoutingRule)
+	r.Handle(fasthttp.MethodGet, "/api/routing/groups", wrap(h.listGroups))
+	r.Handle(fasthttp.MethodPost, "/api/routing/groups", wrap(h.createGroup))
+	r.Handle(fasthttp.MethodGet, "/api/routing/groups/{group_id}", wrap(h.getGroup))
+	r.Handle(fasthttp.MethodPut, "/api/routing/groups/{group_id}", wrap(h.updateGroup))
+	r.Handle(fasthttp.MethodDelete, "/api/routing/groups/{group_id}", wrap(h.deleteGroup))
+	r.Handle(fasthttp.MethodPatch, "/api/routing/groups/{group_id}/enabled", wrap(h.setGroupEnabled))
+	r.Handle(fasthttp.MethodPost, "/api/routing/model-name-available", wrap(h.modelNameAvailable))
 
-	register(fasthttp.MethodGet, "/api/routing/complexity-analyzer-config", "/api/governance/complexity-analyzer-config", h.getComplexityAnalyzerConfig)
-	register(fasthttp.MethodPut, "/api/routing/complexity-analyzer-config", "/api/governance/complexity-analyzer-config", h.updateComplexityAnalyzerConfig)
-	register(fasthttp.MethodPost, "/api/routing/complexity-analyzer-config/reset", "/api/governance/complexity-analyzer-config/reset", h.resetComplexityAnalyzerConfig)
-	// Status never shipped under /api/governance, so it has no legacy alias.
-	r.Handle(fasthttp.MethodGet, "/api/routing/complexity-analyzer-status", lib.ChainMiddlewares(h.getComplexitySemanticStatus, middlewares...))
-	r.Handle(fasthttp.MethodPost, "/api/routing/complexity-analyzer-status/retry", lib.ChainMiddlewares(h.retryComplexitySemanticWarmup, middlewares...))
-	r.Handle(fasthttp.MethodGet, "/api/routing/complexity-analyzer-generations", lib.ChainMiddlewares(h.listComplexityGenerations, middlewares...))
-	r.Handle(fasthttp.MethodDelete, "/api/routing/complexity-analyzer-generations/{namespace}", lib.ChainMiddlewares(h.deleteComplexityGeneration, middlewares...))
-	h.registerComplexitySuggestionRoutes(r, middlewares...)
-	h.registerModelRouterRoutes(r, middlewares...)
+	r.Handle(fasthttp.MethodGet, "/api/routing/routes", wrap(h.listRoutes))
+	r.Handle(fasthttp.MethodPost, "/api/routing/routes", wrap(h.createRoute))
+	r.Handle(fasthttp.MethodPut, "/api/routing/routes/{route_id}", wrap(h.updateRoute))
+	r.Handle(fasthttp.MethodDelete, "/api/routing/routes/{route_id}", wrap(h.deleteRoute))
+	r.Handle(fasthttp.MethodPost, "/api/routing/routes/test", wrap(h.testRoute))
+
+	r.Handle(fasthttp.MethodGet, "/api/routing/overview", wrap(h.overview))
+	r.Handle(fasthttp.MethodGet, "/api/routing/stream", wrap(h.stream))
+	r.Handle(fasthttp.MethodGet, "/api/routing/decisions", wrap(h.decisions))
+	r.Handle(fasthttp.MethodGet, "/api/routing/members/health", wrap(h.memberHealth))
 }
 
-// RoutingTarget represents a single weighted routing target within a rule.
-// All fields except Weight are optional; nil means "use the incoming request's value".
-// Weights across all targets in a rule must sum to 1 (e.g. 0.7 + 0.3 = 1.0).
-type RoutingTarget struct {
-	Provider *string `json:"provider,omitempty"` // nil = use incoming provider
-	Model    *string `json:"model,omitempty"`    // nil = use incoming model
-	KeyID    *string `json:"key_id,omitempty"`   // nil = no key pin
-	Weight   float64 `json:"weight"`             // must be > 0; all weights must sum to 1
-
-	TTFTTimeoutMs *int `json:"ttft_timeout_ms,omitempty"` // nil or 0 = no TTFT deadline
-}
-
-// CreateRoutingRuleRequest represents the request body for creating a routing rule
-type CreateRoutingRuleRequest struct {
-	Name          string                              `json:"name" validate:"required"`
-	Description   string                              `json:"description,omitempty"`
-	Enabled       *bool                               `json:"enabled,omitempty"`    // nil = use DB default (true)
-	ChainRule     *bool                               `json:"chain_rule,omitempty"` // nil = use DB default (false)
-	CelExpression string                              `json:"cel_expression"`
-	Targets       []RoutingTarget                     `json:"targets"` // Required; weights must sum to 1
-	Fallbacks     []configstoreTables.RoutingFallback `json:"fallbacks,omitempty"`
-	Scope         string                              `json:"scope,omitempty"` // Defaults to "global" if not provided
-	ScopeID       *string                             `json:"scope_id,omitempty"`
-	Query         map[string]any                      `json:"query,omitempty"`
-	Priority      int                                 `json:"priority,omitempty"` // Defaults to 0 if not provided
-}
-
-// UpdateRoutingRuleRequest represents the request body for updating a routing rule
-type UpdateRoutingRuleRequest struct {
-	Name          *string                             `json:"name,omitempty"`
-	Description   *string                             `json:"description,omitempty"`
-	Enabled       *bool                               `json:"enabled,omitempty"`
-	ChainRule     *bool                               `json:"chain_rule,omitempty"`
-	CelExpression *string                             `json:"cel_expression,omitempty"`
-	Targets       []RoutingTarget                     `json:"targets,omitempty"` // If provided, replaces all existing targets; weights must sum to 1
-	Fallbacks     []configstoreTables.RoutingFallback `json:"fallbacks,omitempty"`
-	Query         map[string]any                      `json:"query,omitempty"`
-	Priority      *int                                `json:"priority,omitempty"`
-	Scope         *string                             `json:"scope,omitempty"`
-	ScopeID       *string                             `json:"scope_id,omitempty"`
-}
-
-// maxRoutingTTFTTimeoutMs caps a target's TTFT deadline; it mirrors
-// ttft_timeout_ms's maximum in config.schema.json.
-const maxRoutingTTFTTimeoutMs = 300000
-
-// validateRoutingTTFTTimeout checks a target's ttft_timeout_ms; nil and 0 mean "no deadline".
-func validateRoutingTTFTTimeout(ms *int) error {
-	if ms != nil && (*ms < 0 || *ms > maxRoutingTTFTTimeoutMs) {
-		return fmt.Errorf("ttft_timeout_ms must be between 1 and %d (0 disables it)", maxRoutingTTFTTimeoutMs)
-	}
-	return nil
-}
-
-// nilIfZero normalizes a 0 ("no deadline") ttft_timeout_ms to nil so it is stored as NULL.
-func nilIfZero(ms *int) *int {
-	if ms == nil || *ms == 0 {
-		return nil
-	}
-	return ms
-}
-
-// validRoutingScopes contains the allowed scope values for routing rules
-var validRoutingScopes = map[string]bool{
-	"global":      true,
-	"team":        true,
-	"customer":    true,
-	"virtual_key": true,
-	"user":        true,
-}
-
-// errRoutingScopeIDNotFound marks a validateRoutingScopeID failure as a genuine
-// "entity doesn't exist" rejection, as opposed to a store error (DB down, timeout,
-// context cancellation). Callers use errors.Is to tell the two apart: the former
-// is a 400 (bad request data), the latter a 500 (server couldn't verify).
-var errRoutingScopeIDNotFound = errors.New("routing rule scope_id not found")
-
-// validateRoutingScopeID checks that scopeID resolves to an existing entity of the
-// given scope type. A rule whose scope_id doesn't resolve silently matches zero
-// requests (the routing engine caches rules keyed by the real entity ID), so this
-// must be rejected at write time rather than left to fail invisibly at eval time.
-func (h *RoutingHandler) validateRoutingScopeID(ctx context.Context, scope string, scopeID string) error {
-	switch scope {
-	case "virtual_key":
-		if _, err := h.configStore.GetVirtualKey(ctx, scopeID); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("virtual key '%s' not found: %w", scopeID, errRoutingScopeIDNotFound)
-			}
-			return fmt.Errorf("failed to verify virtual key: %w", err)
-		}
-	case "team":
-		if _, err := h.configStore.GetTeam(ctx, scopeID); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("team '%s' not found: %w", scopeID, errRoutingScopeIDNotFound)
-			}
-			return fmt.Errorf("failed to verify team: %w", err)
-		}
-	case "customer":
-		if _, err := h.configStore.GetCustomer(ctx, scopeID); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("customer '%s' not found: %w", scopeID, errRoutingScopeIDNotFound)
-			}
-			return fmt.Errorf("failed to verify customer: %w", err)
-		}
-	case "user":
-		// User ids live outside the config store (they arrive on requests via
-		// the resolved identity context), so existence cannot be verified
-		// here; the id is matched at eval time against the calling user.
-	}
-	return nil
-}
-
-// sendRoutingScopeIDValidationError maps a validateRoutingScopeID error to the
-// right HTTP status: 400 when scope_id genuinely doesn't resolve, 500 when the
-// store itself failed and existence couldn't be determined.
-func sendRoutingScopeIDValidationError(ctx *fasthttp.RequestCtx, err error) {
-	if errors.Is(err, errRoutingScopeIDNotFound) {
-		SendError(ctx, 400, err.Error())
+func (h *RoutingHandler) listGroups(ctx *fasthttp.RequestCtx) {
+	groups, err := h.configStore.GetRoutingGroups(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to list routing groups: "+err.Error())
 		return
 	}
-	logger.Error("failed to validate routing rule scope_id: %v", err)
-	SendError(ctx, 500, "Failed to verify scope_id")
+	if groups == nil {
+		groups = []configstoreTables.TableRoutingGroup{}
+	}
+	SendJSON(ctx, map[string]interface{}{"groups": groups})
 }
 
-// validateRoutingScope validates that the scope value is one of the allowed values
-func validateRoutingScope(scope string) error {
-	if scope == "" {
-		return nil // Empty scope will default to "global" later
+func (h *RoutingHandler) getGroup(ctx *fasthttp.RequestCtx) {
+	id := ctx.UserValue("group_id").(string)
+	group, err := h.configStore.GetRoutingGroup(ctx, id)
+	if err != nil {
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
 	}
-	if !validRoutingScopes[scope] {
-		return fmt.Errorf("invalid scope %q: must be one of: global, team, customer, virtual_key, user", scope)
-	}
-	return nil
+	SendJSON(ctx, group)
 }
 
-// validateRoutingTargets checks that every weight is greater than 0 (as
-// config.schema.json and the dashboard form require), that no two targets share
-// the same (provider, model, key_id) identity, and that all weights sum to 1.
-func validateRoutingTargets(targets []RoutingTarget) error {
-	seen := make(map[string]struct{}, len(targets))
-	total := 0.0
-	for _, t := range targets {
-		if !(t.Weight > 0) {
-			return fmt.Errorf("each target weight must be greater than 0, got %v", t.Weight)
+func (h *RoutingHandler) createGroup(ctx *fasthttp.RequestCtx) {
+	var req CreateRoutingGroupRequest
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	group, err := buildGroupFromRequest(&req)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	group.ID = uuid.NewString()
+	if h.manager.RoutingModelNameTaken(group.ModelName, "") {
+		SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("model name %q is already used by another routing group", group.ModelName))
+		return
+	}
+	if err := h.configStore.CreateRoutingGroup(ctx, group); err != nil {
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
+	}
+	h.reloadGroup(ctx, group.ID)
+	SendJSONWithStatus(ctx, group, fasthttp.StatusCreated)
+}
+
+func (h *RoutingHandler) updateGroup(ctx *fasthttp.RequestCtx) {
+	id := ctx.UserValue("group_id").(string)
+	var req UpdateRoutingGroupRequest
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	existing, err := h.configStore.GetRoutingGroup(ctx, id)
+	if err != nil {
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
+	}
+	group, err := buildGroupFromRequest(&req)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	group.ID = existing.ID
+	group.ConfigVersion = existing.ConfigVersion
+	group.CreatedAt = existing.CreatedAt
+	if h.manager.RoutingModelNameTaken(group.ModelName, existing.ID) {
+		SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("model name %q is already used by another routing group", group.ModelName))
+		return
+	}
+	if err := h.configStore.UpdateRoutingGroup(ctx, group); err != nil {
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
+	}
+	h.reloadGroup(ctx, group.ID)
+	SendJSON(ctx, group)
+}
+
+func (h *RoutingHandler) deleteGroup(ctx *fasthttp.RequestCtx) {
+	id := ctx.UserValue("group_id").(string)
+	if err := h.configStore.DeleteRoutingGroup(ctx, id); err != nil {
+		var referenced *configstore.GroupReferencedError
+		if errors.As(err, &referenced) {
+			SendError(ctx, fasthttp.StatusConflict, "This routing group is still targeted by one or more routes. Delete or retarget those routes first.")
+			return
 		}
-		if t.KeyID != nil && *t.KeyID != "" && (t.Provider == nil || *t.Provider == "") {
-			return fmt.Errorf("key_id requires provider to be set")
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
+	}
+	if err := h.manager.RemoveRoutingGroup(ctx, id); err != nil && !errors.Is(err, ErrRoutingPluginUnavailable) {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Routing group deleted, but refreshing the routing engine failed: "+err.Error())
+		return
+	}
+	SendJSON(ctx, map[string]interface{}{"id": id, "deleted": true})
+}
+
+func (h *RoutingHandler) setGroupEnabled(ctx *fasthttp.RequestCtx) {
+	id := ctx.UserValue("group_id").(string)
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil || req.Enabled == nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Body must be {\"enabled\": true|false}")
+		return
+	}
+	if err := h.configStore.SetRoutingGroupEnabled(ctx, id, *req.Enabled); err != nil {
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
+	}
+	h.reloadGroup(ctx, id)
+	group, err := h.configStore.GetRoutingGroup(ctx, id)
+	if err != nil {
+		sendRoutingStoreError(ctx, "routing group", err)
+		return
+	}
+	SendJSON(ctx, group)
+}
+
+func (h *RoutingHandler) modelNameAvailable(ctx *fasthttp.RequestCtx) {
+	var req struct {
+		ModelName      string `json:"model_name"`
+		ExcludeGroupID string `json:"exclude_group_id"`
+	}
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	name := strings.TrimSpace(req.ModelName)
+	if name == "" {
+		SendJSON(ctx, map[string]interface{}{"available": false, "reason": "model name is required"})
+		return
+	}
+	if h.manager.RoutingModelNameTaken(name, req.ExcludeGroupID) {
+		SendJSON(ctx, map[string]interface{}{"available": false, "reason": "another routing group already uses this model name"})
+		return
+	}
+	SendJSON(ctx, map[string]interface{}{"available": true, "model_name": name})
+}
+
+func (h *RoutingHandler) listRoutes(ctx *fasthttp.RequestCtx) {
+	routes, err := h.configStore.GetRoutes(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to list routes: "+err.Error())
+		return
+	}
+	if routes == nil {
+		routes = []configstoreTables.TableRoute{}
+	}
+	SendJSON(ctx, map[string]interface{}{"routes": routes})
+}
+
+func (h *RoutingHandler) createRoute(ctx *fasthttp.RequestCtx) {
+	var req CreateRouteRequest
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	route, err := h.buildRoute(ctx, &req)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	route.ID = uuid.NewString()
+	if err := h.configStore.CreateRoute(ctx, route); err != nil {
+		sendRoutingStoreError(ctx, "route", err)
+		return
+	}
+	h.reloadRoute(ctx, route.ID)
+	SendJSONWithStatus(ctx, route, fasthttp.StatusCreated)
+}
+
+func (h *RoutingHandler) updateRoute(ctx *fasthttp.RequestCtx) {
+	id := ctx.UserValue("route_id").(string)
+	var req UpdateRouteRequest
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	existing, err := h.configStore.GetRoute(ctx, id)
+	if err != nil {
+		sendRoutingStoreError(ctx, "route", err)
+		return
+	}
+	route, err := h.buildRoute(ctx, &req)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	route.ID = existing.ID
+	route.CreatedAt = existing.CreatedAt
+	if err := h.configStore.UpdateRoute(ctx, route); err != nil {
+		sendRoutingStoreError(ctx, "route", err)
+		return
+	}
+	h.reloadRoute(ctx, route.ID)
+	SendJSON(ctx, route)
+}
+
+func (h *RoutingHandler) deleteRoute(ctx *fasthttp.RequestCtx) {
+	id := ctx.UserValue("route_id").(string)
+	if err := h.configStore.DeleteRoute(ctx, id); err != nil {
+		sendRoutingStoreError(ctx, "route", err)
+		return
+	}
+	if err := h.manager.RemoveRoute(ctx, id); err != nil && !errors.Is(err, ErrRoutingPluginUnavailable) {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Route deleted, but refreshing the routing engine failed: "+err.Error())
+		return
+	}
+	SendJSON(ctx, map[string]interface{}{"id": id, "deleted": true})
+}
+
+func (h *RoutingHandler) testRoute(ctx *fasthttp.RequestCtx) {
+	var req struct {
+		Model        string `json:"model"`
+		Provider     string `json:"provider"`
+		VirtualKeyID string `json:"virtual_key_id"`
+	}
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "model is required")
+		return
+	}
+	SendJSON(ctx, h.manager.RoutingTestMatch(strings.TrimSpace(req.Model), req.Provider, req.VirtualKeyID))
+}
+
+func (h *RoutingHandler) overview(ctx *fasthttp.RequestCtx) {
+	limit := 20
+	if raw := string(ctx.QueryArgs().Peek("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 500 {
+			limit = parsed
 		}
-		if err := validateRoutingTTFTTimeout(t.TTFTTimeoutMs); err != nil {
-			return err
+	}
+	SendJSON(ctx, h.manager.RoutingOverview(limit))
+}
+
+func (h *RoutingHandler) decisions(ctx *fasthttp.RequestCtx) {
+	limit := 100
+	if raw := string(ctx.QueryArgs().Peek("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 500 {
+			limit = parsed
+		}
+	}
+	SendJSON(ctx, map[string]interface{}{"decisions": h.manager.RoutingOverview(limit).Decisions})
+}
+
+// routingStreamDecisionLimit matches the board's activity window.
+const routingStreamDecisionLimit = 30
+
+// routingStreamPayload is one frame of the live routing board feed.
+type routingStreamPayload struct {
+	Groups        []configstoreTables.TableRoutingGroup `json:"groups"`
+	Overview      routing.Overview                      `json:"overview"`
+	MembersHealth []routing.MemberHealth                `json:"members_health"`
+}
+
+// stream pushes the routing board over server-sent events. Runtime changes
+// (a decision starts, settles, a member cools down, configuration reloads)
+// wake the writer, so the dashboard is live without polling; a slow burst is
+// coalesced into a single frame.
+func (h *RoutingHandler) stream(ctx *fasthttp.RequestCtx) {
+	ctx.SetContentType("text/event-stream")
+	ctx.Response.Header.Set("Cache-Control", "no-cache, no-transform")
+	ctx.Response.Header.Set("Connection", "keep-alive")
+	ctx.Response.Header.Set("X-Accel-Buffering", "no")
+
+	done := ctx.Done()
+	changes := h.manager.RoutingChanges()
+
+	ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+		writeFrame := func() bool {
+			readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			groups, err := h.configStore.GetRoutingGroups(readCtx)
+			cancel()
+			if err != nil || groups == nil {
+				groups = []configstoreTables.TableRoutingGroup{}
+			}
+			health := h.manager.RoutingMemberHealth()
+			if health == nil {
+				health = []routing.MemberHealth{}
+			}
+			payload := routingStreamPayload{
+				Groups:        groups,
+				Overview:      h.manager.RoutingOverview(routingStreamDecisionLimit),
+				MembersHealth: health,
+			}
+			data, err := sonic.Marshal(payload)
+			if err != nil {
+				return true
+			}
+			if _, err := w.WriteString("data: "); err != nil {
+				return false
+			}
+			if _, err := w.Write(data); err != nil {
+				return false
+			}
+			if _, err := w.WriteString("\n\n"); err != nil {
+				return false
+			}
+			return w.Flush() == nil
 		}
 
-		// Canonicalise identity: lowercase provider/model, treat nil == "".
-		provider := ""
-		if t.Provider != nil {
-			provider = strings.ToLower(*t.Provider)
+		if !writeFrame() {
+			return
 		}
-		model := ""
-		if t.Model != nil {
-			model = strings.ToLower(*t.Model)
+		heartbeat := time.NewTicker(15 * time.Second)
+		defer heartbeat.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case _, ok := <-changes:
+				if !ok {
+					return
+				}
+				// Let the few steps of one request settle before snapshotting.
+				time.Sleep(80 * time.Millisecond)
+			drain:
+				for {
+					select {
+					case <-changes:
+					default:
+						break drain
+					}
+				}
+				if !writeFrame() {
+					return
+				}
+			case <-heartbeat.C:
+				if _, err := w.WriteString(": keep-alive\n\n"); err != nil {
+					return
+				}
+				if err := w.Flush(); err != nil {
+					return
+				}
+			}
 		}
-		keyID := ""
-		if t.KeyID != nil {
-			keyID = *t.KeyID
+	})
+}
+
+func (h *RoutingHandler) memberHealth(ctx *fasthttp.RequestCtx) {
+	health := h.manager.RoutingMemberHealth()
+	if health == nil {
+		health = []routing.MemberHealth{}
+	}
+	SendJSON(ctx, map[string]interface{}{"members": health})
+}
+
+// buildGroupFromRequest validates a create/update payload.
+func buildGroupFromRequest(req *CreateRoutingGroupRequest) (*configstoreTables.TableRoutingGroup, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, errors.New("name is required")
+	}
+	modelName := strings.TrimSpace(req.ModelName)
+	if modelName == "" {
+		return nil, errors.New("model_name is required")
+	}
+	strategy := strings.TrimSpace(req.Strategy)
+	if strategy == "" {
+		strategy = configstoreTables.RoutingStrategyOrdered
+	}
+	switch strategy {
+	case configstoreTables.RoutingStrategyOrdered, configstoreTables.RoutingStrategyRoundRobin,
+		configstoreTables.RoutingStrategyRandom, configstoreTables.RoutingStrategyWeighted:
+	default:
+		return nil, fmt.Errorf("strategy must be one of ordered, round_robin, random, weighted")
+	}
+	ttl := 1800
+	if req.StickyTTLSeconds != nil {
+		ttl = *req.StickyTTLSeconds
+	}
+	if ttl < routing.MinStickyTTLSeconds || ttl > routing.MaxStickyTTLSeconds {
+		return nil, fmt.Errorf("sticky_ttl_seconds must be between %d and %d", routing.MinStickyTTLSeconds, routing.MaxStickyTTLSeconds)
+	}
+	header := strings.ToLower(strings.TrimSpace(req.StickyHeader))
+	if header == "" {
+		header = "x-bifrost-session-id"
+	}
+	if req.ModelContext != nil && *req.ModelContext <= 0 {
+		return nil, errors.New("model_context must be a positive token count")
+	}
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens <= 0 {
+		return nil, errors.New("max_output_tokens must be a positive token count")
+	}
+
+	group := &configstoreTables.TableRoutingGroup{
+		Name:              name,
+		ModelName:         modelName,
+		ModelNameKey:      configstoreTables.NormalizeModelNameKey(modelName),
+		Description:       strings.TrimSpace(req.Description),
+		Strategy:          strategy,
+		StickyEnabled:     boolValue(req.StickyEnabled, true),
+		StickyTTLSeconds:  ttl,
+		StickyHeader:      header,
+		StickyFingerprint: boolValue(req.StickyFingerprint, false),
+		Enabled:           boolValue(req.Enabled, true),
+		ConfigVersion:     1,
+		ModelContext:      req.ModelContext,
+		MaxOutputTokens:   req.MaxOutputTokens,
+	}
+
+	seen := make(map[string]struct{}, len(req.Members))
+	for index, payload := range req.Members {
+		provider := strings.TrimSpace(payload.Provider)
+		model := strings.TrimSpace(payload.Model)
+		if provider == "" || model == "" {
+			return nil, fmt.Errorf("member %d: provider and model are required", index+1)
 		}
-		key := provider + "|" + model + "|" + keyID
-		if _, exists := seen[key]; exists {
-			return fmt.Errorf("duplicate target entry: provider=%q model=%q key_id=%q", provider, model, keyID)
+		weight := payload.Weight
+		if weight == 0 {
+			weight = 1
+		}
+		if weight < 1 || weight > 1000 {
+			return nil, fmt.Errorf("member %s/%s: weight must be between 1 and 1000", provider, model)
+		}
+		key := strings.ToLower(provider) + "|" + model
+		if _, duplicate := seen[key]; duplicate {
+			return nil, fmt.Errorf("member %s/%s is listed more than once", provider, model)
 		}
 		seen[key] = struct{}{}
-
-		total += t.Weight
-	}
-	if math.Abs(total-1.0) > 0.001 {
-		return fmt.Errorf("target weights must sum to 1, got %.4f", total)
-	}
-	return nil
-}
-
-// validateRoutingFallbacks ensures each fallback names a known provider. The legacy string form only
-// splits on a known prefix, so an unknown one surfaces as an empty provider; the object form carries
-// the provider verbatim, so it is checked against the registry explicitly to match.
-func validateRoutingFallbacks(fallbacks []configstoreTables.RoutingFallback) error {
-	for i, fb := range fallbacks {
-		provider := strings.TrimSpace(string(fb.Provider))
-		if provider == "" || !schemas.IsKnownProvider(provider) {
-			return fmt.Errorf("fallbacks[%d] %q is invalid: must use a known provider prefix (e.g. \"openai/gpt-4o\" or \"azure/\" for the incoming model)", i, fb.String())
+		position := payload.Position
+		if position == 0 {
+			position = index + 1
 		}
-		if fb.ProviderKeyName != nil && strings.TrimSpace(*fb.ProviderKeyName) != "" {
-			return fmt.Errorf("fallbacks[%d] provider_key_name is a config.json-only field; send key_id over the API", i)
+		group.Members = append(group.Members, configstoreTables.TableRoutingGroupMember{
+			ID:       uuid.NewString(),
+			Position: position,
+			Provider: provider,
+			Model:    model,
+			Weight:   weight,
+			Enabled:  boolValue(payload.Enabled, true),
+			KeyIDs:   trimmedNonEmpty(payload.KeyIDs),
+		})
+	}
+	if len(group.Members) == 0 {
+		return nil, errors.New("at least one member is required")
+	}
+	return group, nil
+}
+
+func (h *RoutingHandler) buildRoute(ctx *fasthttp.RequestCtx, req *CreateRouteRequest) (*configstoreTables.TableRoute, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, errors.New("name is required")
+	}
+	matchModel := strings.TrimSpace(req.MatchModel)
+	if matchModel == "" {
+		return nil, errors.New("match_model is required")
+	}
+	if strings.TrimSpace(req.TargetGroupID) == "" {
+		return nil, errors.New("target_group_id is required")
+	}
+	if _, err := h.configStore.GetRoutingGroup(ctx, req.TargetGroupID); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return nil, errors.New("target_group_id does not reference an existing routing group")
+		}
+		return nil, err
+	}
+	route := &configstoreTables.TableRoute{
+		Name:          name,
+		Priority:      req.Priority,
+		Position:      req.Position,
+		Enabled:       boolValue(req.Enabled, true),
+		MatchModel:    matchModel,
+		TargetGroupID: strings.TrimSpace(req.TargetGroupID),
+		UpdatedAt:     time.Now(),
+	}
+	if req.MatchProvider != nil {
+		trimmed := strings.TrimSpace(*req.MatchProvider)
+		if trimmed != "" {
+			route.MatchProvider = &trimmed
 		}
 	}
-	return nil
-}
-
-func (h *RoutingHandler) getComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
-
-	cfg, err := h.configStore.GetComplexityAnalyzerConfig(ctx)
-	if err != nil {
-		if !errors.Is(err, configstore.ErrConfigUnreadable) {
-			// The store itself is unreachable. Serving defaults here would
-			// report a broken installation as a working one.
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get complexity analyzer config: %v", err))
-			return
+	if req.MatchVirtualKeyID != nil {
+		trimmed := strings.TrimSpace(*req.MatchVirtualKeyID)
+		if trimmed != "" {
+			route.MatchVirtualKeyID = &trimmed
 		}
-		// A stored config this version cannot read is already being ignored by
-		// the analyzer, which fell back to defaults at boot for the same reason
-		// and only logged a warning. Failing the page instead of showing that
-		// hides it: routing has already changed behaviour, and the operator
-		// cannot see or fix the config through a screen that will not load.
-		logger.Warn("serving default complexity analyzer config: %v", err)
-		cfg = nil
 	}
-	if cfg == nil {
-		defaults := complexity.DefaultAnalyzerConfig()
-		SendJSON(ctx, defaults)
-		return
-	}
-	// A suggestions block saved before they moved to model routers is not
-	// served: it does nothing, and a client that saves back what it read
-	// would be refused for it.
-	served := *cfg
-	served.Suggestions = nil
-	SendJSON(ctx, served)
+	return route, nil
 }
 
-// complexityConfigSuggestionsError refuses a suggestions block on the
-// complexity analyzer config: phrase suggestions are made for model routers.
-const complexityConfigSuggestionsError = "phrase suggestions are set per model router (suggestions on /api/routing/model-routers/{id}), not on the complexity analyzer config"
+func (h *RoutingHandler) reloadGroup(ctx context.Context, id string) {
+	_ = h.manager.ReloadRoutingGroup(ctx, id)
+}
 
-func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
+func (h *RoutingHandler) reloadRoute(ctx context.Context, id string) {
+	_ = h.manager.ReloadRoute(ctx, id)
+}
 
-	var payload complexity.AnalyzerConfig
-	decoder := json.NewDecoder(bytes.NewReader(ctx.PostBody()))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
-		return
+func sendRoutingStoreError(ctx *fasthttp.RequestCtx, resource string, err error) {
+	switch {
+	case errors.Is(err, configstore.ErrNotFound):
+		SendError(ctx, fasthttp.StatusNotFound, strings.Title(resource)+" not found")
+	case IsUniqueConstraintError(err):
+		SendError(ctx, fasthttp.StatusConflict, strings.Title(resource)+" name or model name already exists")
+	default:
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to persist "+resource+": "+err.Error())
 	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		SendError(ctx, fasthttp.StatusBadRequest, "invalid request format: multiple JSON values")
-		return
-	}
-	if payload.Suggestions != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, complexityConfigSuggestionsError)
-		return
-	}
+}
 
-	normalized, err := complexity.ValidateAndNormalize(&payload)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
+func boolValue(value *bool, fallback bool) bool {
+	if value == nil {
+		return fallback
 	}
+	return *value
+}
 
-	if err := h.routingManager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		// An unreachable routing plugin says nothing about the submitted config, so it
-		// must not be reported as a rejected payload the operator could fix by editing.
-		if errors.Is(err, ErrRoutingPluginUnavailable) {
-			SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
-			return
+// trimmedNonEmpty drops blank entries and duplicates from an input list, so an
+// empty selection is stored as NULL rather than as a stray empty string.
+func trimmedNonEmpty(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			continue
 		}
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
+		if _, duplicate := seen[trimmed]; duplicate {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
 	}
-
-	before, _ := h.configStore.GetComplexityAnalyzerConfig(ctx)
-	if err := h.configStore.UpdateComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update complexity analyzer config: %v", err))
-		return
-	}
-	if err := h.reloadComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
-		return
-	}
-
-	lib.RecordAuditChange(ctx, "complexity_analyzer_config.updated", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), normalized)
-	SendJSON(ctx, normalized)
-}
-
-func (h *RoutingHandler) resetComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
-
-	// Reset owns the two sections it is named for — the tier boundaries and the
-	// phrase lists — and nothing else. The rest of the record is deployment
-	// state configured elsewhere: the embedding provider, model, and storage
-	// selection, without which classification stops entirely. Replacing the
-	// whole record would turn "restore the default phrases" into "turn the
-	// classifier off", which is neither what the endpoint says nor what the
-	// operator confirmed.
-	//
-	// The section hashes ride along for the same reason they are carried over on
-	// an ordinary update: they record which config.json sections have already
-	// been applied. Clearing them would let config.json reapply its phrases on
-	// the next boot and silently undo this reset.
-	//
-	// The store performs the swap: reading the record here and writing it back
-	// would leave a window in which a concurrent save of the preserved sections
-	// is read before the save and overwritten after it.
-	before, _ := h.configStore.GetComplexityAnalyzerConfig(ctx)
-	defaults := complexity.DefaultAnalyzerConfig()
-	restored, err := h.configStore.ResetComplexityAnalyzerConfig(ctx, &defaults)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reset complexity analyzer config: %v", err))
-		return
-	}
-	if err := h.reloadComplexityAnalyzerConfig(ctx, restored); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
-		return
-	}
-
-	lib.RecordAuditChange(ctx, "complexity_analyzer_config.reset", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), restored)
-	SendJSON(ctx, restored)
-}
-
-// auditComplexityConfig returns cfg for the audit diff, or nil when nothing was stored.
-func auditComplexityConfig(cfg *complexity.AnalyzerConfig) any {
-	if cfg == nil {
+	if len(out) == 0 {
 		return nil
 	}
-	return cfg
-}
-
-func (h *RoutingHandler) reloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
-	return h.routingManager.ReloadComplexityAnalyzerConfig(ctx, config)
-}
-
-// getComplexitySemanticStatus returns the non-persisted readiness of semantic
-// complexity routing so configuration clients can distinguish saved from ready.
-func (h *RoutingHandler) getComplexitySemanticStatus(ctx *fasthttp.RequestCtx) {
-	status, err := h.routingManager.GetComplexitySemanticStatus(ctx)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to get semantic complexity status: %v", err))
-		return
-	}
-	response := complexityStatusResponse{
-		SemanticStatusInfo:                status,
-		DecisionDefaults:                  configstore.DefaultComplexityDecisionGuidance(),
-		SuggestionDefaultInstructions:     suggest.DefaultInstructions(),
-		SuggestionDefaultTierInstructions: suggest.DefaultTierInstructions(),
-	}
-	// The llm classifier state rides the same endpoint and must not be able to
-	// fail the whole response.
-	if llmStatus, llmErr := h.routingManager.GetComplexityLLMStatus(ctx); llmErr != nil {
-		logger.Warn("failed to get llm complexity status: %v", llmErr)
-	} else {
-		response.LLM = &llmStatus
-		response.LLMDefaultPrompt = complexity.DefaultLLMClassifierGuidance()
-	}
-	SendJSON(ctx, response)
-}
-
-// retryComplexitySemanticWarmup restarts a failed semantic warmup without
-// changing the saved analyzer configuration.
-func (h *RoutingHandler) retryComplexitySemanticWarmup(ctx *fasthttp.RequestCtx) {
-	status, retried, err := h.routingManager.RetryComplexitySemanticWarmup(ctx)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to retry semantic complexity warmup: %v", err))
-		return
-	}
-	if !retried {
-		SendError(ctx, fasthttp.StatusConflict, "semantic complexity warmup can only be retried after a failure")
-		return
-	}
-	lib.RecordAuditChange(ctx, "complexity_analyzer.warmup_retried", "complexity_analyzer", "complexity_analyzer", "Complexity analyzer", nil, map[string]any{"retried": true})
-	SendJSONWithStatus(ctx, complexityStatusResponse{SemanticStatusInfo: status}, fasthttp.StatusAccepted)
-}
-
-// getRoutingRules retrieves all routing rules with optional filtering from database
-func (h *RoutingHandler) getRoutingRules(ctx *fasthttp.RequestCtx) {
-	// Get query parameters for filtering
-	scope := string(ctx.QueryArgs().Peek("scope"))
-	scopeID := string(ctx.QueryArgs().Peek("scope_id"))
-
-	// If scope/scopeID filters are specified, use the existing non-paginated path
-	if scope != "" || scopeID != "" {
-		rules, err := h.configStore.GetRoutingRulesByScope(ctx, scope, scopeID)
-		if err != nil {
-			SendError(ctx, 500, "Failed to get routing rules")
-			return
-		}
-		response := make([]configstoreTables.TableRoutingRule, 0, len(rules))
-		for _, rule := range rules {
-			response = append(response, rule)
-		}
-		SendJSON(ctx, map[string]interface{}{
-			"rules":       response,
-			"count":       len(response),
-			"total_count": len(response),
-			"limit":       len(response),
-			"offset":      0,
-		})
-		return
-	}
-
-	// Check for pagination parameters
-	limitStr := string(ctx.QueryArgs().Peek("limit"))
-	offsetStr := string(ctx.QueryArgs().Peek("offset"))
-	search := string(ctx.QueryArgs().Peek("search"))
-
-	if limitStr != "" || offsetStr != "" || search != "" {
-		// Paginated path
-		params := configstore.RoutingRulesQueryParams{
-			Search: search,
-		}
-		if limitStr != "" {
-			n, err := strconv.Atoi(limitStr)
-			if err != nil {
-				SendError(ctx, 400, "Invalid limit parameter: must be a number")
-				return
-			}
-			if n < 0 {
-				SendError(ctx, 400, "Invalid limit parameter: must be non-negative")
-				return
-			}
-			params.Limit = n
-		}
-		if offsetStr != "" {
-			n, err := strconv.Atoi(offsetStr)
-			if err != nil {
-				SendError(ctx, 400, "Invalid offset parameter: must be a number")
-				return
-			}
-			if n < 0 {
-				SendError(ctx, 400, "Invalid offset parameter: must be non-negative")
-				return
-			}
-			params.Offset = n
-		}
-
-		params.Limit, params.Offset = ClampPaginationParams(params.Limit, params.Offset)
-		rules, totalCount, err := h.configStore.GetRoutingRulesPaginated(ctx, params)
-		if err != nil {
-			logger.Error("failed to retrieve routing rules: %v", err)
-			SendError(ctx, 500, "Failed to retrieve routing rules")
-			return
-		}
-		SendJSON(ctx, map[string]interface{}{
-			"rules":       rules,
-			"count":       len(rules),
-			"total_count": totalCount,
-			"limit":       params.Limit,
-			"offset":      params.Offset,
-		})
-		return
-	}
-
-	// Non-paginated path: return all routing rules
-	rules, err := h.configStore.GetRoutingRules(ctx)
-	if err != nil {
-		logger.Error("failed to retrieve routing rules: %v", err)
-		SendError(ctx, 500, "Failed to retrieve routing rules")
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"rules":       rules,
-		"count":       len(rules),
-		"total_count": len(rules),
-		"limit":       len(rules),
-		"offset":      0,
-	})
-}
-
-// getRoutingRule retrieves a single routing rule by ID from database
-func (h *RoutingHandler) getRoutingRule(ctx *fasthttp.RequestCtx) {
-	ruleID := ctx.UserValue("rule_id").(string)
-
-	rule, err := h.configStore.GetRoutingRule(ctx, ruleID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Routing rule not found")
-			return
-		}
-		logger.Error("failed to get routing rule: %v", err)
-		SendError(ctx, 500, "Failed to retrieve routing rule")
-		return
-	}
-
-	SendJSON(ctx, map[string]interface{}{
-		"rule": rule,
-	})
-}
-
-// createRoutingRule creates a new routing rule
-func (h *RoutingHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
-	// Parse request body
-	var req CreateRoutingRuleRequest
-	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, 400, "Invalid JSON")
-		return
-	}
-
-	// Validate required fields
-	if req.Name == "" {
-		SendError(ctx, 400, "name field is required")
-		return
-	}
-
-	// Validate targets
-	if len(req.Targets) == 0 {
-		SendError(ctx, 400, "at least one target is required")
-		return
-	}
-	if err := validateRoutingTargets(req.Targets); err != nil {
-		SendError(ctx, 400, err.Error())
-		return
-	}
-	if err := validateRoutingFallbacks(req.Fallbacks); err != nil {
-		SendError(ctx, 400, err.Error())
-		return
-	}
-	// Reject malformed CEL at write time instead of it silently failing at first evaluation.
-	if err := rules.ValidateCELExpression(req.CelExpression); err != nil {
-		SendError(ctx, 400, fmt.Sprintf("invalid CEL expression: %s", err.Error()))
-		return
-	}
-
-	// Set defaults and normalize scope/scope_id
-	scope := req.Scope
-	if scope == "" {
-		scope = "global"
-	}
-
-	// Validate scope value before normalization
-	if err := validateRoutingScope(scope); err != nil {
-		SendError(ctx, 400, err.Error())
-		return
-	}
-
-	// Validate: scope_id required for non-global scopes; must be nil/empty for global
-	if scope == "global" {
-		req.ScopeID = nil // normalize: global rules must not have scope_id
-	} else if req.ScopeID == nil || *req.ScopeID == "" {
-		SendError(ctx, 400, "scope_id field is required when scope is not global")
-		return
-	} else if err := h.validateRoutingScopeID(ctx, scope, *req.ScopeID); err != nil {
-		sendRoutingScopeIDValidationError(ctx, err)
-		return
-	}
-
-	// Build targets
-	ruleID := uuid.NewString()
-	targets := make([]configstoreTables.TableRoutingTarget, 0, len(req.Targets))
-	for _, t := range req.Targets {
-		targets = append(targets, configstoreTables.TableRoutingTarget{
-			Provider:      t.Provider,
-			Model:         t.Model,
-			KeyID:         t.KeyID,
-			Weight:        t.Weight,
-			TTFTTimeoutMs: nilIfZero(t.TTFTTimeoutMs),
-		})
-	}
-
-	// Create routing rule
-	// Handle Enabled/ChainRule: nil means use DB default (true/false), otherwise use provided value
-	enabled := req.Enabled
-	if enabled == nil {
-		enabled = bifrost.Ptr(true)
-	}
-	chainRule := false // DB default
-	if req.ChainRule != nil {
-		chainRule = *req.ChainRule
-	}
-	rule := &configstoreTables.TableRoutingRule{
-		ID:              ruleID,
-		Name:            req.Name,
-		Description:     req.Description,
-		Enabled:         enabled,
-		ChainRule:       chainRule,
-		CelExpression:   req.CelExpression,
-		Targets:         targets,
-		Scope:           scope,
-		ScopeID:         req.ScopeID,
-		Priority:        req.Priority,
-		ParsedFallbacks: req.Fallbacks,
-		ParsedQuery:     req.Query,
-	}
-
-	// Create in database
-	if err := h.configStore.CreateRoutingRule(ctx, rule); err != nil {
-		if errors.Is(err, configstore.ErrRoutingRulePriorityTaken) {
-			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("%v; use a different priority", err))
-			return
-		}
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			SendError(ctx, fasthttp.StatusConflict, err.Error())
-			return
-		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to create routing rule: %v", err))
-		return
-	}
-
-	// Update in-memory store via manager callback
-	if err := h.routingManager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
-		return
-	}
-
-	lib.RecordAuditChange(ctx, "routing_rule.created", "routing_rule", rule.ID, rule.Name, nil, rule)
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Routing rule created successfully",
-		"rule":    rule,
-	})
-}
-
-// updateRoutingRule updates an existing routing rule
-func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
-	ruleID := ctx.UserValue("rule_id").(string)
-
-	// Parse request body
-	var req UpdateRoutingRuleRequest
-	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, 400, "Invalid JSON")
-		return
-	}
-
-	rule, err := h.configStore.GetRoutingRule(ctx, ruleID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Routing rule not found")
-			return
-		}
-		logger.Error("failed to get routing rule: %v", err)
-		SendError(ctx, 500, "Failed to retrieve routing rule")
-		return
-	}
-	before := lib.AuditSnapshot(rule)
-
-	// Update fields if provided
-	if req.Name != nil && *req.Name != "" {
-		rule.Name = *req.Name
-	}
-	if req.Description != nil {
-		rule.Description = *req.Description
-	}
-	if req.Enabled != nil {
-		rule.Enabled = req.Enabled
-	}
-	if req.ChainRule != nil {
-		rule.ChainRule = *req.ChainRule
-	}
-	if req.CelExpression != nil {
-		// Validate only when the field is supplied, so unrelated updates (e.g. toggling
-		// enabled) never start failing on a pre-existing malformed expression.
-		if err := rules.ValidateCELExpression(*req.CelExpression); err != nil {
-			SendError(ctx, 400, fmt.Sprintf("invalid CEL expression: %s", err.Error()))
-			return
-		}
-		rule.CelExpression = *req.CelExpression
-	}
-	if req.Targets != nil {
-		if len(req.Targets) == 0 {
-			SendError(ctx, 400, "at least one routing target is required")
-			return
-		}
-		if err := validateRoutingTargets(req.Targets); err != nil {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		newTargets := make([]configstoreTables.TableRoutingTarget, 0, len(req.Targets))
-		for _, t := range req.Targets {
-			newTargets = append(newTargets, configstoreTables.TableRoutingTarget{
-				Provider:      t.Provider,
-				Model:         t.Model,
-				KeyID:         t.KeyID,
-				Weight:        t.Weight,
-				TTFTTimeoutMs: nilIfZero(t.TTFTTimeoutMs),
-			})
-		}
-		rule.Targets = newTargets
-	}
-	if req.Priority != nil {
-		rule.Priority = *req.Priority
-	}
-	if req.Query != nil {
-		rule.ParsedQuery = req.Query
-	}
-	if req.Fallbacks != nil {
-		if err := validateRoutingFallbacks(req.Fallbacks); err != nil {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		rule.ParsedFallbacks = req.Fallbacks
-	}
-	if req.Scope != nil && *req.Scope != "" {
-		// Validate scope value before updating
-		if err := validateRoutingScope(*req.Scope); err != nil {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		rule.Scope = *req.Scope
-	}
-	if req.ScopeID != nil {
-		rule.ScopeID = req.ScopeID
-	}
-
-	// If scope is global, ensure scope_id is nil
-	if rule.Scope == "global" {
-		rule.ScopeID = nil
-	} else if rule.ScopeID == nil || *rule.ScopeID == "" {
-		SendError(ctx, 400, "scope_id field is required when scope is not global")
-		return
-	} else if req.Scope != nil || req.ScopeID != nil {
-		// Only re-validate when scope or scope_id actually changed in this request;
-		// avoids re-checking on every unrelated update (e.g. toggling enabled).
-		if err := h.validateRoutingScopeID(ctx, rule.Scope, *rule.ScopeID); err != nil {
-			sendRoutingScopeIDValidationError(ctx, err)
-			return
-		}
-	}
-
-	// Update in database
-	if err := h.configStore.UpdateRoutingRule(ctx, rule); err != nil {
-		if errors.Is(err, configstore.ErrRoutingRulePriorityTaken) {
-			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("%v; use a different priority", err))
-			return
-		}
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			SendError(ctx, fasthttp.StatusConflict, err.Error())
-			return
-		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to update routing rule in database: %v", err))
-		return
-	}
-
-	// Update in-memory store via manager callback
-	if err := h.routingManager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
-		return
-	}
-
-	lib.RecordAuditChange(ctx, "routing_rule.updated", "routing_rule", rule.ID, rule.Name, before, rule)
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Routing rule updated successfully",
-		"rule":    rule,
-	})
-}
-
-// deleteRoutingRule deletes a routing rule
-func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
-	ruleID := ctx.UserValue("rule_id").(string)
-
-	existing, _ := h.configStore.GetRoutingRule(ctx, ruleID)
-	// Delete from database
-	if err := h.configStore.DeleteRoutingRule(ctx, ruleID); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Routing rule not found")
-			return
-		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to delete routing rule from database: %v", err))
-		return
-	}
-
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated)
-	if err := h.routingManager.RemoveRoutingRule(ctx, ruleID); err != nil {
-		logger.Error("failed to remove routing rule from memory: %v", err)
-	}
-
-	targetName := ruleID
-	var before any
-	if existing != nil {
-		targetName = existing.Name
-		before = existing
-	}
-	lib.RecordAuditChange(ctx, "routing_rule.deleted", "routing_rule", ruleID, targetName, before, nil)
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Routing rule deleted successfully",
-	})
-}
-
-// complexityGenerationsResponse lists what the vector store is holding for
-// semantic complexity routing.
-type complexityGenerationsResponse struct {
-	Generations []complexity.GenerationInfo `json:"generations"`
-}
-
-// listComplexityGenerations reports every exemplar generation in the configured
-// vector store, flagging the serving one.
-//
-// Each configuration change mints a new fingerprinted generation, and retired
-// ones are only reclaimed automatically on a node-local store: on a shared
-// backend another replica may still be serving one, so they accumulate. The
-// backend holds no phrase text, so without this listing a retired generation is
-// an opaque hash an operator has no safe way to identify.
-func (h *RoutingHandler) listComplexityGenerations(ctx *fasthttp.RequestCtx) {
-	generations, err := h.routingManager.ListComplexityGenerations(ctx)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to list complexity generations: %v", err))
-		return
-	}
-	if generations == nil {
-		generations = []complexity.GenerationInfo{}
-	}
-	SendJSON(ctx, complexityGenerationsResponse{Generations: generations})
-}
-
-// deleteComplexityGeneration removes one retired generation and its vectors.
-//
-// The serving generation is refused rather than deleted: routing would keep
-// querying a namespace that no longer exists until the next warmup replaced it.
-func (h *RoutingHandler) deleteComplexityGeneration(ctx *fasthttp.RequestCtx) {
-	namespace, ok := ctx.UserValue("namespace").(string)
-	if !ok || strings.TrimSpace(namespace) == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "namespace is required")
-		return
-	}
-
-	if err := h.routingManager.DeleteComplexityGeneration(ctx, namespace); err != nil {
-		switch {
-		case errors.Is(err, complexity.ErrGenerationActive):
-			SendError(ctx, fasthttp.StatusConflict, err.Error())
-		case errors.Is(err, complexity.ErrNotAGeneration):
-			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		case errors.Is(err, complexity.ErrClassifierUnavailable):
-			SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
-		default:
-			SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to delete complexity generation: %v", err))
-		}
-		return
-	}
-	lib.RecordAuditChange(ctx, "complexity_generation.deleted", "complexity_generation", namespace, namespace, map[string]any{"namespace": namespace}, nil)
-	SendJSON(ctx, map[string]string{"status": "deleted", "namespace": namespace})
+	return out
 }

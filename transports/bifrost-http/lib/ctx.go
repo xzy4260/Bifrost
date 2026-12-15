@@ -870,12 +870,23 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, allHeaders)
 
 	// Same order as enterprise audit logs: the forwarding headers first, then the TCP peer.
-	if store != nil && store.ShouldCaptureClientIP() {
-		if clientIP := ClientForwardedIP(ctx); clientIP != "" {
-			bifrostCtx.SetValue(schemas.BifrostContextKeyClientIP, clientIP)
-		} else if ip := ctx.RemoteIP(); ip != nil && !ip.IsUnspecified() {
-			bifrostCtx.SetValue(schemas.BifrostContextKeyClientIP, ip.String())
+	callerAddr := ClientForwardedIP(ctx)
+	if callerAddr == "" {
+		if ip := ctx.RemoteIP(); ip != nil && !ip.IsUnspecified() {
+			callerAddr = ip.String()
 		}
+	}
+	// The routing board labels each connection with the caller's address, so it
+	// is recorded even when log capture is off; the log row still applies its
+	// own capture_client_ip setting.
+	if callerAddr != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyCallerAddr, callerAddr)
+		if store != nil && store.ShouldCaptureClientIP() {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyClientIP, callerAddr)
+		}
+	}
+	if ua := string(ctx.Request.Header.Peek("User-Agent")); ua != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyUserAgent, ua)
 	}
 
 	// Session stickiness: an explicit x-bf-session-id wins, otherwise the

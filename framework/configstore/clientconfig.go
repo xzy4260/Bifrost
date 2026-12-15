@@ -148,7 +148,6 @@ type ClientConfig struct {
 	EntityAccessProfileMode                 tables.EntityAccessProfileMode        `json:"entity_access_profile_mode,omitempty"`          // Enterprise: "union" (default) or "intersect" combination of team, business unit and customer access profiles with a caller's own access
 	HiddenRequestTypes                      []string                              `json:"hidden_request_types,omitempty"`                // Request types excluded from dashboard and log API reads; logs are still written
 	UsageEstimationTokenizers               []string                              `json:"usage_estimation_tokenizers,omitempty"`         // Embedded tokenizer families ("anthropic", "deepseek", "llama2", "llama3", "all") used to estimate a cancelled stream's usage; empty uses only o200k_base/cl100k_base
-	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
 	SkillsExternalClientURL                 *schemas.SecretVar                    `json:"skills_external_client_url,omitempty"`          // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
@@ -287,14 +286,6 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	// Default is true; only hash the opt-out to avoid config hash churn on upgrade.
 	if !c.EnforceVKObjectOwnership {
 		hash.Write([]byte("enforceVKObjectOwnership:false"))
-	}
-
-	// Always hash when non-zero — explicitly setting the default (10) is a meaningful
-	// config change that should be reflected in the hash. The migration that introduces
-	// this field backfills existing rows with RoutingChainMaxDepth=10 and regenerates
-	// their config_hash so there is no hash churn on upgrade for unmodified configs.
-	if c.RoutingChainMaxDepth > 0 {
-		hash.Write([]byte("routingChainMaxDepth:" + strconv.Itoa(c.RoutingChainMaxDepth)))
 	}
 
 	if c.MCPAgentDepth > 0 {
@@ -2045,117 +2036,6 @@ func GenerateProviderGovernanceHash(p tables.TableProvider) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// GenerateComplexityAnalyzerConfigHashes returns stable section hashes for
-// config.json-sourced analyzer config.
-func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (ComplexityAnalyzerConfigHashes, error) {
-	if config == nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("complexity analyzer config is nil")
-	}
-
-	normalized := config.Normalized()
-	normalized.ConfigHashes = ComplexityAnalyzerConfigHashes{}
-	if err := normalized.Validate(); err != nil {
-		return ComplexityAnalyzerConfigHashes{}, err
-	}
-
-	tierHash, err := hashComplexityValue(normalized.TierBoundaries)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash tier boundaries: %w", err)
-	}
-	simpleHash, err := hashComplexityValue(normalized.Keywords.SimpleKeywords)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash simple keywords: %w", err)
-	}
-	mediumHash, err := hashComplexityValue(normalized.Keywords.MediumKeywords)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash medium keywords: %w", err)
-	}
-	complexHash, err := hashComplexityValue(normalized.Keywords.ComplexKeywords)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash complex keywords: %w", err)
-	}
-
-	hashes := ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  tierHash,
-		SimpleKeywords:  simpleHash,
-		MediumKeywords:  mediumHash,
-		ComplexKeywords: complexHash,
-	}
-
-	if normalized.Semantic != nil {
-		settingsHash, err := hashComplexityValue(normalized.Semantic)
-		if err != nil {
-			return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash semantic settings: %w", err)
-		}
-		hashes.SemanticSettings = settingsHash
-	}
-
-	if config.Classifier != "" {
-		settingsHash, err := hashComplexityValue(normalized.Classifier)
-		if err != nil {
-			return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash classifier settings: %w", err)
-		}
-		hashes.ClassifierSettings = settingsHash
-	}
-
-	if normalized.Decision != nil {
-		settingsHash, err := hashComplexityValue(normalized.Decision)
-		if err != nil {
-			return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash decision settings: %w", err)
-		}
-		hashes.DecisionSettings = settingsHash
-	}
-
-	if normalized.LLM != nil {
-		settingsHash, err := hashComplexityValue(normalized.LLM)
-		if err != nil {
-			return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash llm settings: %w", err)
-		}
-		hashes.LLMSettings = settingsHash
-	}
-
-	if normalized.Session != nil {
-		settingsHash, err := hashComplexityValue(normalized.Session)
-		if err != nil {
-			return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash session settings: %w", err)
-		}
-		hashes.SessionSettings = settingsHash
-	}
-
-	if normalized.Suggestions != nil {
-		settingsHash, err := hashComplexityValue(normalized.Suggestions)
-		if err != nil {
-			return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash suggestions settings: %w", err)
-		}
-		hashes.SuggestionsSettings = settingsHash
-	}
-
-	return hashes, nil
-}
-
-// legacyMediumKeywordsHashFromSectionHashes combines legacy code and technical hashes into the canonical medium hash.
-func legacyMediumKeywordsHashFromSectionHashes(codeHash, technicalHash string) (string, error) {
-	if codeHash == "" && technicalHash == "" {
-		return "", nil
-	}
-	return hashComplexityValue(struct {
-		CodeKeywords      string `json:"code_keywords"`
-		TechnicalKeywords string `json:"technical_keywords"`
-	}{
-		CodeKeywords:      codeHash,
-		TechnicalKeywords: technicalHash,
-	})
-}
-
-// hashComplexityValue returns a stable hash for one complexity configuration section.
-func hashComplexityValue(value any) (string, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
-}
 
 // writeHashField writes a field identifier and a length-prefixed value so the
 // resulting byte stream is unambiguous and cannot collide via concatenation.
@@ -2166,20 +2046,6 @@ func writeHashField(hash hash.Hash, fieldID, value string) {
 	hash.Write([]byte(":"))
 	hash.Write([]byte(value))
 	hash.Write([]byte(";"))
-}
-
-// GenerateRoutingRuleHash generates a SHA256 hash for a routing rule.
-// This is used to detect changes to routing rules between config.json and database.
-// routingTargetHashPayload is a canonical struct for hashing a routing target.
-// Used to ensure deterministic hashes regardless of slice order.
-// Fields use plain string (not *string) so nil and "" both marshal to "" and produce the same hash.
-type routingTargetHashPayload struct {
-	Provider string  `json:"provider"`
-	Model    string  `json:"model"`
-	KeyID    string  `json:"key_id"`
-	Weight   float64 `json:"weight"`
-	// TTFTTimeoutMs is omitted when unset so targets without it keep their hash.
-	TTFTTimeoutMs int `json:"ttft_timeout_ms,omitempty"`
 }
 
 // derefStr returns the dereferenced value of s, or "" if s is nil.
@@ -2198,119 +2064,7 @@ func derefInt(n *int) int {
 	return *n
 }
 
-// Skips: CreatedAt, UpdatedAt (dynamic fields)
-func GenerateRoutingRuleHash(r tables.TableRoutingRule) (string, error) {
-	hash := sha256.New()
 
-	// Hash ID
-	hash.Write([]byte(r.ID))
-
-	// Hash Name
-	hash.Write([]byte(r.Name))
-
-	// Hash Description
-	hash.Write([]byte(r.Description))
-
-	// Hash Enabled (nil treated as DB default true)
-	if r.EnabledValue() {
-		hash.Write([]byte("enabled:true"))
-	} else {
-		hash.Write([]byte("enabled:false"))
-	}
-
-	// Hash CelExpression
-	hash.Write([]byte(r.CelExpression))
-
-	// Hash Targets: sort by canonical marshaled payload for determinism, then hash each target as a single blob
-	targets := make([]tables.TableRoutingTarget, len(r.Targets))
-	copy(targets, r.Targets)
-	sort.Slice(targets, func(i, j int) bool {
-		pi := routingTargetHashPayload{Provider: derefStr(targets[i].Provider), Model: derefStr(targets[i].Model), KeyID: derefStr(targets[i].KeyID), Weight: targets[i].Weight, TTFTTimeoutMs: derefInt(targets[i].TTFTTimeoutMs)}
-		pj := routingTargetHashPayload{Provider: derefStr(targets[j].Provider), Model: derefStr(targets[j].Model), KeyID: derefStr(targets[j].KeyID), Weight: targets[j].Weight, TTFTTimeoutMs: derefInt(targets[j].TTFTTimeoutMs)}
-		di, err := sonic.Marshal(pi)
-		if err != nil {
-			return false
-		}
-		dj, err := sonic.Marshal(pj)
-		if err != nil {
-			return false
-		}
-		return string(di) < string(dj)
-	})
-	for _, t := range targets {
-		payload := routingTargetHashPayload{Provider: derefStr(t.Provider), Model: derefStr(t.Model), KeyID: derefStr(t.KeyID), Weight: t.Weight, TTFTTimeoutMs: derefInt(t.TTFTTimeoutMs)}
-		data, err := sonic.Marshal(payload)
-		if err != nil {
-			return "", err
-		}
-		hash.Write(data)
-	}
-
-	// Hash Fallbacks: use DB string when set, else marshal ParsedFallbacks (config-origin)
-	if r.Fallbacks != nil {
-		hash.Write([]byte(*r.Fallbacks))
-	} else if len(r.ParsedFallbacks) > 0 {
-		data, err := sonic.Marshal(r.ParsedFallbacks)
-		if err != nil {
-			return "", err
-		}
-		hash.Write(data)
-	}
-
-	// Hash Query: use raw string when set, else marshal ParsedQuery (config-origin)
-	// Use OrderedMap's deterministic marshalling to ensure consistent hashes across runs
-	if r.Query != nil {
-		hash.Write([]byte(*r.Query))
-	} else if len(r.ParsedQuery) > 0 {
-		// Convert map to OrderedMap and use sorted marshalling for deterministic hashes
-		orderedMap := schemas.OrderedMapFromMap(r.ParsedQuery)
-		data, err := orderedMap.MarshalSorted()
-		if err != nil {
-			return "", err
-		}
-		hash.Write(data)
-	}
-
-	// Hash ChainRule
-	if r.ChainRule {
-		hash.Write([]byte("chain_rule:true"))
-	} else {
-		hash.Write([]byte("chain_rule:false"))
-	}
-
-	// Hash Scope
-	hash.Write([]byte(r.Scope))
-
-	// Hash ScopeID (nil = global)
-	scopeID := ""
-	if r.ScopeID != nil {
-		scopeID = *r.ScopeID
-	}
-	hash.Write([]byte(scopeID))
-
-	// Hash Priority
-	hash.Write([]byte(strconv.Itoa(r.Priority)))
-
-	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-// GeneratePricingOverrideHash generates a SHA256 hash for a pricing override.
-// Skips: CreatedAt, UpdatedAt, ConfigHash (dynamic/meta fields).
-func GeneratePricingOverrideHash(p tables.TablePricingOverride) (string, error) {
-	hash := sha256.New()
-	hash.Write([]byte(p.ID))
-	hash.Write([]byte(p.Name))
-	hash.Write([]byte(p.ScopeKind))
-	hash.Write([]byte(derefStr(p.UserID)))
-	hash.Write([]byte(derefStr(p.VirtualKeyID)))
-	hash.Write([]byte(derefStr(p.ProviderID)))
-	hash.Write([]byte(derefStr(p.ProviderKeyID)))
-	hash.Write([]byte(p.MatchType))
-	hash.Write([]byte(p.Pattern))
-	hash.Write([]byte(p.RequestTypesJSON))
-	hash.Write([]byte(p.PricingPatchJSON))
-	return hex.EncodeToString(hash.Sum(nil)), nil
-}
 
 // GenerateMCPClientHash generates a SHA256 hash for an MCP client.
 // This is used to detect changes to MCP clients between config.json and database.
@@ -3007,17 +2761,15 @@ type ConfigMap map[schemas.ModelProvider]ProviderConfig
 // GovernanceConfig contains governance entities loaded from the config store or
 // reconciled from config.json.
 type GovernanceConfig struct {
-	VirtualKeys              []tables.TableVirtualKey      `json:"virtual_keys"`
-	Teams                    []tables.TableTeam            `json:"teams"`
-	Customers                []tables.TableCustomer        `json:"customers"`
-	Budgets                  []tables.TableBudget          `json:"budgets"`
-	RateLimits               []tables.TableRateLimit       `json:"rate_limits"`
-	ModelConfigs             []tables.TableModelConfig     `json:"model_configs"`
-	Providers                []tables.TableProvider        `json:"providers"`
-	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules"`
-	PricingOverrides         []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
-	AuthConfig               *AuthConfig                   `json:"auth_config,omitempty"`
-	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"`
+	VirtualKeys      []tables.TableVirtualKey      `json:"virtual_keys"`
+	Teams            []tables.TableTeam            `json:"teams"`
+	Customers        []tables.TableCustomer        `json:"customers"`
+	Budgets          []tables.TableBudget          `json:"budgets"`
+	RateLimits       []tables.TableRateLimit       `json:"rate_limits"`
+	ModelConfigs     []tables.TableModelConfig     `json:"model_configs"`
+	Providers        []tables.TableProvider        `json:"providers"`
+	PricingOverrides []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
+	AuthConfig       *AuthConfig                   `json:"auth_config,omitempty"`
 }
 
 // MaxOpenAPIURLLength bounds the framework config's openapi_url, matching config.schema.json.

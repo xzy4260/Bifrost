@@ -1010,11 +1010,6 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// so 0 clears a previously stored cooldown.
 	updatedConfig.VKRotationCooldown = payload.ClientConfig.VKRotationCooldown
 
-	// No restart needed - routing engine reads via pointer, change is effective immediately.
-	if payload.ClientConfig.RoutingChainMaxDepth > 0 {
-		updatedConfig.RoutingChainMaxDepth = payload.ClientConfig.RoutingChainMaxDepth
-	}
-
 	// Update external base URL for OAuth client redirect_uri (nil clears the override).
 	// Validation is performed up front in this handler so a failure here cannot leave the process in a partial state.
 	updatedConfig.MCPExternalClientURL = payload.ClientConfig.MCPExternalClientURL

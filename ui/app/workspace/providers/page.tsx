@@ -21,7 +21,6 @@ import {
 } from "@/lib/store";
 import { KnownProvider, ModelProvider, ModelProviderName, ProviderStatus } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
-import { decisionProviderIconKey } from "@/lib/utils/decisionModelProviders";
 import { CLOUDFLARE_PROVIDER, isMigratableCloudflareProvider } from "@/lib/utils/cloudflareMigration";
 import { DATABRICKS_PROVIDER, isCustomDatabricksProvider } from "@/lib/utils/databricksMigration";
 import { showLoadError } from "@/lib/utils/loadError";
@@ -53,10 +52,10 @@ export default function Providers() {
 	const { t } = useTranslation("models");
 	const { t: tCommon } = useTranslation("common");
 
-	// Redirect Settings-only users to Custom pricing tab
+	// Settings-only users land on the settings page, which they can reach.
 	useEffect(() => {
 		if (!hasProvidersAccess && hasSettingsOnly) {
-			navigate({ to: "/workspace/custom-pricing", replace: true });
+			navigate({ to: "/workspace/config", replace: true });
 		}
 	}, [hasProvidersAccess, hasSettingsOnly, navigate]);
 
@@ -359,16 +358,9 @@ export default function Providers() {
 												}
 											}}
 										>
-											{/* A custom provider has no logo of its own, so it shows its base format's. Decision-model
-											    providers (Laya, Nimble, Clef) are the one exception: they get their model family's logo
-											    instead of Typesafe's. See lib/utils/decisionModelProviders.ts; that logic is specific to the
-											    Complexity Router's decision models, not a general custom-provider icon. */}
+											{/* A custom provider has no logo of its own, so it shows its base format's. */}
 											<RenderProviderIcon
-												provider={
-													(isCustom
-														? (decisionProviderIconKey(p) ?? p.custom_provider_config?.base_provider_type)
-														: p.name) as ProviderIconType
-												}
+												provider={(isCustom ? p.custom_provider_config?.base_provider_type : p.name) as ProviderIconType}
 												size="sm"
 												className="h-4 w-4 shrink-0"
 											/>

@@ -1,6 +1,5 @@
 import { isReservedMetadataKey } from "@/lib/registries/logs";
 import type { GuardrailJudgeCall, LogEntry, PassthroughLogParams, ResponsesMessage } from "@/lib/types/logs";
-import { isLogLevel, type LogLevel } from "@/lib/utils/logLevel";
 
 /**
  * Which message the Raw JSON tab shows when a log row carries no raw payload.
@@ -59,25 +58,6 @@ export function isShownMetadataKey(key: string, isRealtimeTurn: boolean): boolea
 	if (key === "isAsyncRequest") return false;
 	if (isReservedMetadataKey(key)) return false;
 	return !(isRealtimeTurn && REALTIME_HEADER_METADATA_KEYS.has(key));
-}
-
-export interface RoutingDecisionLine {
-	timestamp: number | null;
-	engine: string | null;
-	level: LogLevel | null;
-	message: string;
-}
-
-// The logging plugin writes each routing entry as `[unix-ms] [engine] [level] - message`.
-// Rows stored before the level was recorded read `[unix-ms] [engine] - message`, so the
-// level group is optional and those lines parse with a null level.
-const ROUTING_LINE_PATTERN = /^\[(\d+)\]\s+\[([^\]]+)\](?:\s+\[([^\]]+)\])?\s+-\s+(.*)$/;
-
-export function parseRoutingDecisionLine(line: string): RoutingDecisionLine {
-	const match = line.match(ROUTING_LINE_PATTERN);
-	if (!match) return { timestamp: null, engine: null, level: null, message: line };
-	const level = match[3]?.toLowerCase();
-	return { timestamp: Number(match[1]), engine: match[2], level: isLogLevel(level) ? level : null, message: match[4] };
 }
 
 // Pulls a human-readable failure reason out of a provider error body. A provider whose

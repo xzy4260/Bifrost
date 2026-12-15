@@ -100,14 +100,8 @@ var filterDataMatViewBackedDims = map[string]struct{}{
 	filterDimAliases:        {},
 	filterDimSelectedKeys:   {},
 	filterDimVirtualKeys:    {},
-	filterDimRoutingRules:   {},
-	filterDimRoutingEngines: {},
 	filterDimStopReasons:    {},
 	filterDimToolCallNames:  {},
-	filterDimTeams:          {},
-	filterDimCustomers:      {},
-	filterDimUsers:          {},
-	filterDimBusinessUnits:  {},
 }
 
 // shouldCacheFilterDimensions reports whether the requested dimensions are
@@ -186,17 +180,10 @@ const (
 	filterDimAliases        = "aliases"
 	filterDimSelectedKeys   = "selected_keys"
 	filterDimVirtualKeys    = "virtual_keys"
-	filterDimRoutingRules   = "routing_rules"
-	filterDimRoutingEngines = "routing_engines"
 	filterDimStopReasons    = "stop_reasons"
 	filterDimToolCallNames  = "tool_call_names"
 	filterDimApps           = "apps"
 	filterDimUserAgents     = "user_agents"
-	filterDimTeams          = "teams"
-	filterDimCustomers      = "customers"
-	filterDimUsers          = "users"
-	filterDimBusinessUnits  = "business_units"
-	filterDimProjects       = "projects"
 	filterDimMetadataKeys   = "metadata_keys"
 )
 
@@ -216,9 +203,9 @@ const (
 
 var allFilterDimensions = []string{
 	filterDimModels, filterDimAliases, filterDimSelectedKeys, filterDimVirtualKeys,
-	filterDimRoutingRules, filterDimRoutingEngines, filterDimStopReasons, filterDimToolCallNames, filterDimApps,
-	filterDimUserAgents, filterDimTeams, filterDimCustomers, filterDimUsers,
-	filterDimBusinessUnits, filterDimProjects, filterDimMetadataKeys,
+	filterDimStopReasons, filterDimToolCallNames, filterDimApps,
+	filterDimUserAgents,
+	filterDimMetadataKeys,
 }
 
 var allMCPFilterDimensions = []string{
@@ -336,7 +323,6 @@ func parseParentRequestIDFilter(ctx *fasthttp.RequestCtx) string {
 type RedactedKeysManager interface {
 	GetAllRedactedKeys(ctx context.Context, ids []string) []schemas.Key
 	GetAllRedactedVirtualKeys(ctx context.Context, ids []string) []tables.TableVirtualKey
-	GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule
 }
 
 // LogRedactionMappingResolver optionally exposes decoded redaction mappings on log-detail responses.
@@ -600,16 +586,12 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 
 	selectedKeyIDs := make(map[string]struct{})
 	virtualKeyIDs := make(map[string]struct{})
-	routingRuleIDs := make(map[string]struct{})
 	for _, log := range result.Logs {
 		if log.SelectedKeyID != "" {
 			selectedKeyIDs[log.SelectedKeyID] = struct{}{}
 		}
 		if log.VirtualKeyID != nil && *log.VirtualKeyID != "" {
 			virtualKeyIDs[*log.VirtualKeyID] = struct{}{}
-		}
-		if log.RoutingRuleID != nil && *log.RoutingRuleID != "" {
-			routingRuleIDs[*log.RoutingRuleID] = struct{}{}
 		}
 	}
 
@@ -634,10 +616,6 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 	if len(virtualKeyIDs) > 0 {
 		redactedVirtualKeys = h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
-	var redactedRoutingRules []tables.TableRoutingRule
-	if len(routingRuleIDs) > 0 {
-		redactedRoutingRules = h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
-	}
 
 	for i, log := range result.Logs {
 		if log.SelectedKeyID != "" && log.SelectedKeyName != "" {
@@ -645,9 +623,6 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 		}
 		if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
-		}
-		if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
 		}
 	}
 
@@ -867,16 +842,12 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 
 	selectedKeyIDs := make(map[string]struct{})
 	virtualKeyIDs := make(map[string]struct{})
-	routingRuleIDs := make(map[string]struct{})
 	for _, log := range result.Logs {
 		if log.SelectedKeyID != "" {
 			selectedKeyIDs[log.SelectedKeyID] = struct{}{}
 		}
 		if log.VirtualKeyID != nil && *log.VirtualKeyID != "" {
 			virtualKeyIDs[*log.VirtualKeyID] = struct{}{}
-		}
-		if log.RoutingRuleID != nil && *log.RoutingRuleID != "" {
-			routingRuleIDs[*log.RoutingRuleID] = struct{}{}
 		}
 	}
 
@@ -901,10 +872,6 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 	if len(virtualKeyIDs) > 0 {
 		redactedVirtualKeys = h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
-	var redactedRoutingRules []tables.TableRoutingRule
-	if len(routingRuleIDs) > 0 {
-		redactedRoutingRules = h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
-	}
 
 	// Add selected key, virtual key, and routing rule to the result
 	for i, log := range result.Logs {
@@ -913,9 +880,6 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 		}
 		if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
-		}
-		if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
 		}
 	}
 
@@ -989,10 +953,6 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 	if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
 		redactedVirtualKeys := h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
 		log.VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
-	}
-	if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-		redactedRoutingRules := h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, []string{*log.RoutingRuleID})
-		log.RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
 	}
 
 	SendJSON(ctx, log)
@@ -1879,17 +1839,6 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 			}
 			return names, nil
 		}
-	case logstore.RankingDimensionRoutingRule:
-		if rk == nil {
-			return nil
-		}
-		return func(ctx context.Context, ids []string) (map[string]string, error) {
-			names := make(map[string]string, len(ids))
-			for _, rule := range rk.GetAllRedactedRoutingRules(ctx, ids) {
-				names[rule.ID] = rule.Name
-			}
-			return names, nil
-		}
 	case logstore.RankingDimensionSelectedKey:
 		if rk == nil {
 			return nil
@@ -2231,17 +2180,10 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		aliases        []string
 		selectedKeys   []logging.KeyPair
 		virtualKeys    []logging.KeyPair
-		routingRules   []logging.KeyPair
-		routingEngines []string
 		stopReasons    []string
 		toolCallNames  []string
 		apps           []string
 		userAgents     []string
-		teams          []logging.KeyPair
-		customers      []logging.KeyPair
-		users          []logging.KeyPair
-		businessUnits  []logging.KeyPair
-		projects       []logging.KeyPair
 		metadataKeys   map[string][]string
 		mu             sync.Mutex
 	)
@@ -2299,30 +2241,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 			return nil
 		})
 	}
-	if _, ok := want[filterDimRoutingRules]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableRoutingRules(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			routingRules = result
-			mu.Unlock()
-			return nil
-		})
-	}
-	if _, ok := want[filterDimRoutingEngines]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableRoutingEngines(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			routingEngines = result
-			mu.Unlock()
-			return nil
-		})
-	}
 	if _, ok := want[filterDimStopReasons]; ok {
 		g.Go(func() error {
 			result, err := h.logManager.GetAvailableStopReasons(gCtx, defaultFilterDataLimit, query)
@@ -2367,66 +2285,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 			}
 			mu.Lock()
 			userAgents = result
-			mu.Unlock()
-			return nil
-		})
-	}
-	if _, ok := want[filterDimTeams]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableTeams(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			teams = result
-			mu.Unlock()
-			return nil
-		})
-	}
-	if _, ok := want[filterDimCustomers]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableCustomers(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			customers = result
-			mu.Unlock()
-			return nil
-		})
-	}
-	if _, ok := want[filterDimUsers]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableUsers(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			users = result
-			mu.Unlock()
-			return nil
-		})
-	}
-	if _, ok := want[filterDimBusinessUnits]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableBusinessUnits(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			businessUnits = result
-			mu.Unlock()
-			return nil
-		})
-	}
-	if _, ok := want[filterDimProjects]; ok {
-		g.Go(func() error {
-			result, err := h.logManager.GetAvailableProjects(gCtx, defaultFilterDataLimit, query)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			projects = result
 			mu.Unlock()
 			return nil
 		})
@@ -2480,16 +2338,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 			redactedVirtualKeys[virtualKey.ID] = virtualKey
 		}
 	}
-	redactedRoutingRules := make(map[string]tables.TableRoutingRule)
-	if _, ok := want[filterDimRoutingRules]; ok && len(routingRules) > 0 {
-		routingRuleIDs := make([]string, len(routingRules))
-		for i, rule := range routingRules {
-			routingRuleIDs[i] = rule.ID
-		}
-		for _, routingRule := range h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, routingRuleIDs) {
-			redactedRoutingRules[routingRule.ID] = routingRule
-		}
-	}
 
 	// Check if all selected key ids are present in the redacted selected keys (will not be present in case a key is deleted, but we still need to show its filter)
 	for _, selectedKey := range selectedKeys {
@@ -2516,16 +2364,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Check if all routing rule ids are present in the redacted routing rules (will not be present in case a routing rule is deleted, but we still need to show its filter)
-	for _, routingRule := range routingRules {
-		if _, ok := redactedRoutingRules[routingRule.ID]; !ok {
-			// Create a new routing rule struct directly since we know it doesn't exist
-			redactedRoutingRules[routingRule.ID] = tables.TableRoutingRule{
-				ID:   routingRule.ID,
-				Name: routingRule.Name + " (deleted)",
-			}
-		}
-	}
 
 	// Convert maps to arrays for frontend consumption
 	selectedKeysArray := make([]schemas.Key, 0, len(redactedSelectedKeys))
@@ -2536,11 +2374,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 	virtualKeysArray := make([]tables.TableVirtualKey, 0, len(redactedVirtualKeys))
 	for _, key := range redactedVirtualKeys {
 		virtualKeysArray = append(virtualKeysArray, key)
-	}
-
-	routingRulesArray := make([]tables.TableRoutingRule, 0, len(redactedRoutingRules))
-	for _, rule := range redactedRoutingRules {
-		routingRulesArray = append(routingRulesArray, rule)
 	}
 
 	payload := make(map[string]interface{}, len(dims))
@@ -2556,12 +2389,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 	if _, ok := want[filterDimVirtualKeys]; ok {
 		payload[filterDimVirtualKeys] = virtualKeysArray
 	}
-	if _, ok := want[filterDimRoutingRules]; ok {
-		payload[filterDimRoutingRules] = routingRulesArray
-	}
-	if _, ok := want[filterDimRoutingEngines]; ok {
-		payload[filterDimRoutingEngines] = routingEngines
-	}
 	if _, ok := want[filterDimStopReasons]; ok {
 		payload[filterDimStopReasons] = stopReasons
 	}
@@ -2573,21 +2400,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 	}
 	if _, ok := want[filterDimUserAgents]; ok {
 		payload[filterDimUserAgents] = userAgents
-	}
-	if _, ok := want[filterDimTeams]; ok {
-		payload[filterDimTeams] = teams
-	}
-	if _, ok := want[filterDimCustomers]; ok {
-		payload[filterDimCustomers] = customers
-	}
-	if _, ok := want[filterDimUsers]; ok {
-		payload[filterDimUsers] = users
-	}
-	if _, ok := want[filterDimBusinessUnits]; ok {
-		payload[filterDimBusinessUnits] = businessUnits
-	}
-	if _, ok := want[filterDimProjects]; ok {
-		payload[filterDimProjects] = projects
 	}
 	if _, ok := want[filterDimMetadataKeys]; ok {
 		if metadataKeys == nil {
@@ -2901,36 +2713,6 @@ func findRedactedVirtualKey(redactedVirtualKeys []tables.TableVirtualKey, id str
 	}
 }
 
-// findRedactedRoutingRule matches a redacted routing rule or returns a deleted-rule placeholder.
-func findRedactedRoutingRule(redactedRoutingRules []tables.TableRoutingRule, id string, name string) *tables.TableRoutingRule {
-	if len(redactedRoutingRules) == 0 {
-		return &tables.TableRoutingRule{
-			ID: id,
-			Name: func() string {
-				if name != "" {
-					return name + " (deleted)"
-				} else {
-					return ""
-				}
-			}(),
-		}
-	}
-	for _, routingRule := range redactedRoutingRules {
-		if routingRule.ID == id {
-			return &routingRule
-		}
-	}
-	return &tables.TableRoutingRule{
-		ID: id,
-		Name: func() string {
-			if name != "" {
-				return name + " (deleted)"
-			} else {
-				return ""
-			}
-		}(),
-	}
-}
 
 // parseCommaSeparated splits a comma-separated string into a slice
 func parseCommaSeparated(s string) []string {

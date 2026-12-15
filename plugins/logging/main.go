@@ -2793,12 +2793,6 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			Name: *entry.VirtualKeyName,
 		}
 	}
-	if entry.RoutingRuleID != nil && entry.RoutingRuleName != nil && *entry.RoutingRuleID != "" && *entry.RoutingRuleName != "" {
-		entry.RoutingRule = &tables.TableRoutingRule{
-			ID:   *entry.RoutingRuleID,
-			Name: *entry.RoutingRuleName,
-		}
-	}
 	p.persistCompletedEntry(ctx, entry, pending.EvictedPartial)
 	p.scheduleDeferredUsageUpdate(ctx, requestID, entry.TokenUsageParsed != nil)
 	return result, bifrostErr, nil

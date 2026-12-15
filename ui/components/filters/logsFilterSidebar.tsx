@@ -8,7 +8,7 @@ import { ScrollArea } from "@/components/ui/scrollArea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { getRequestTypeLabel, getRoutingEngineLabel, RequestTypes, Statuses } from "@/lib/constants/logs";
+import { getRequestTypeLabel, RequestTypes, Statuses } from "@/lib/constants/logs";
 import {
 	getMetadataFilterGroups,
 	listedOptions,
@@ -16,19 +16,11 @@ import {
 	type RecordedMetadataValues,
 } from "@/lib/registries/logs";
 import { useGetAgentsQuery, useGetAvailableFilterDataQuery, useGetProvidersQuery } from "@/lib/store";
-import {
-	COMPLEXITY_MECHANISM_LABELS,
-	COMPLEXITY_MECHANISM_VALUES,
-	COMPLEXITY_TIER_VALUES,
-	LEGACY_COMPLEXITY_TIER_VALUES,
-} from "@/lib/types/complexityRouter";
-import { useGetModelRoutersQuery } from "@/lib/store/apis/governanceApi";
 import type { LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { metadataFilterValueCount, normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod } from "@/lib/utils/timeRange";
 import "@enterprise/lib/registrations/logs";
-import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { ChevronDown, LoaderCircle, PanelLeftClose, Plus, RotateCcw, Search } from "lucide-react";
 import { Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -41,13 +33,12 @@ const COLLAPSE_STORAGE_KEY = "logs-filter-sidebar-collapsed";
 interface LogsSidebarProps {
 	filters: LogFilters;
 	onFiltersChange: (filters: LogFilters) => void;
-	// Personal build: the enterprise entity dimensions (user/team/customer/
-	// business unit/project) stay out of the dashboard, which has no entity
-	// governance to filter by.
+	// Kept for callers that still pass it; entity dimensions (user/team/customer/
+	// business unit/project) are no longer part of the logs filters.
 	hideEntityFilters?: boolean;
 }
 
-export function LogsFilterSidebar({ filters, onFiltersChange, hideEntityFilters = false }: LogsSidebarProps) {
+export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps) {
 	const { t } = useTranslation("observability");
 	const isMobile = useIsMobile();
 	const [collapsed, setCollapsed] = useState(false);
@@ -133,27 +124,13 @@ export function LogsFilterSidebar({ filters, onFiltersChange, hideEntityFilters 
 					<AppFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<TypeFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<AliasesFilter filters={filters} onFiltersChange={onFiltersChange} />
-					<RoutingEnginesFilter filters={filters} onFiltersChange={onFiltersChange} />
-					<RoutingRulesFilter filters={filters} onFiltersChange={onFiltersChange} />
-					<ModelRouterFilter filters={filters} onFiltersChange={onFiltersChange} />
 					{getMetadataFilterGroups().map((group) => (
 						<LabelledMetadataFilter key={group.title} group={group} filters={filters} onFiltersChange={onFiltersChange} />
 					))}
-					<ComplexityTierFilter filters={filters} onFiltersChange={onFiltersChange} />
-					<ComplexityMechanismFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<AgentFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<RequestSessionFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<AgentCorrelationFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<LocalCachingFilter filters={filters} onFiltersChange={onFiltersChange} />
-					{!hideEntityFilters && (
-						<>
-							<UserFilter filters={filters} onFiltersChange={onFiltersChange} />
-							<TeamFilter filters={filters} onFiltersChange={onFiltersChange} />
-							<CustomerFilter filters={filters} onFiltersChange={onFiltersChange} />
-							<BusinessUnitFilter filters={filters} onFiltersChange={onFiltersChange} />
-							<ProjectFilter filters={filters} onFiltersChange={onFiltersChange} />
-						</>
-					)}
 					<SessionFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<CostFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<StopReasonFilter filters={filters} onFiltersChange={onFiltersChange} />
@@ -866,230 +843,6 @@ function VirtualKeysFilter({ filters, onFiltersChange, defaultOpen }: FilterComp
 }
 
 // ---------------------------------------------------------------------------
-// RoutingEnginesFilter
-// ---------------------------------------------------------------------------
-
-function RoutingEnginesFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.routing_engine_used || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["routing_engines"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableRoutingEngines = filterData?.routing_engines || [];
-
-	if (!isUninitialized && !isLoading && availableRoutingEngines.length === 0 && !hasActive && !opened) return null;
-
-	return (
-		<FilterSection
-			title={t("filters.routingEngines")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="routing-engines-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchEngines")}
-				items={availableRoutingEngines.map((engine) => ({
-					key: engine,
-					label: getRoutingEngineLabel(engine, t),
-				}))}
-				isSelected={(engine) => (filters.routing_engine_used || []).includes(engine)}
-				onToggle={(engine) => {
-					const current = filters.routing_engine_used || [];
-					const next = current.includes(engine) ? current.filter((e) => e !== engine) : [...current, engine];
-					onFiltersChange({ ...filters, routing_engine_used: next });
-				}}
-				testIdPrefix="routing-engines-filter"
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// RoutingRulesFilter
-// ---------------------------------------------------------------------------
-
-function RoutingRulesFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.routing_rule_ids || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["routing_rules"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableRoutingRules = filterData?.routing_rules || [];
-	const nameToIds = useMemo(() => groupByName(availableRoutingRules), [availableRoutingRules]);
-
-	if (!isUninitialized && !isLoading && availableRoutingRules.length === 0 && !hasActive && !opened) return null;
-
-	const toggle = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.routing_rule_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
-		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, routing_rule_ids: next });
-	};
-
-	const isSelected = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.routing_rule_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
-	};
-
-	return (
-		<FilterSection
-			title={t("filters.routingRules")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="routing-rules-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchRules")}
-				items={dedup(availableRoutingRules).map((name) => ({ key: name, label: name }))}
-				isSelected={isSelected}
-				onToggle={toggle}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="routing-rules-filter"
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// ModelRouterFilter – model routers, listed from the gateway's configuration,
-// whose API is gated on Governance, so the list is hidden without it.
-// ---------------------------------------------------------------------------
-
-// ModelRouterFilter filters on the model router that took a request, by id,
-// listed by name. The list is fetched only once the section is opened.
-function ModelRouterFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const { t: tc } = useTranslation("common");
-	const canView = useRbac(RbacResource.Routers, RbacOperation.View);
-	const selected = filters.model_router_ids || [];
-	const [opened, setOpened] = useState(defaultOpen || selected.length > 0);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const query = useGetModelRoutersQuery(undefined, { skip: !canView || (!opened && selected.length === 0) });
-	// Without Routers access the list cannot be read, but a filter a log
-	// link applied must still be visible and removable.
-	if (!canView && selected.length === 0) return null;
-	const testIdPrefix = "model-routers-filter";
-	const listed = (query.data?.routers ?? []).map((router) => ({ key: router.id, label: router.name }));
-	// Logs keep the id of a router that has since been deleted, so a selected
-	// id the list no longer has stays offered, by its id.
-	const items = [...listed, ...selected.filter((id) => !listed.some((item) => item.key === id)).map((id) => ({ key: id, label: id }))];
-	const toggle = (id: string) =>
-		onFiltersChange({ ...filters, model_router_ids: selected.includes(id) ? selected.filter((v) => v !== id) : [...selected, id] });
-	return (
-		<FilterSection
-			title={t("filters.modelRouters")}
-			defaultOpen={defaultOpen || selected.length > 0}
-			loading={query.isLoading}
-			onOpenChange={setOpened}
-			testId={`${testIdPrefix}-toggle`}
-		>
-			{query.isError && (
-				<div className="text-destructive flex items-center justify-between gap-2 px-1 pb-2 text-xs" data-testid={`${testIdPrefix}-error`}>
-					<span>{t("filters.loadFailed")}</span>
-					<Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => void query.refetch()}>
-						{tc("retry")}
-					</Button>
-				</div>
-			)}
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchModelRouters")}
-				items={items}
-				isSelected={(id) => selected.includes(id)}
-				onToggle={toggle}
-				testIdPrefix={testIdPrefix}
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// ComplexityTierFilter – static enum, no fetch (tiers are a closed value set)
-// ---------------------------------------------------------------------------
-
-function ComplexityTierFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.complexity_tiers || []).length > 0;
-	// Legacy tiers (REASONING, merged into COMPLEX) are offered so historical
-	// rows recorded under the old scheme stay reachable through the filter.
-	const tiers: { value: string; label: string }[] = [
-		...COMPLEXITY_TIER_VALUES.map((tier) => ({ value: tier as string, label: tier.toLowerCase() })),
-		...LEGACY_COMPLEXITY_TIER_VALUES.map((tier) => ({ value: tier as string, label: `${tier.toLowerCase()} (legacy)` })),
-	];
-	return (
-		<FilterSection title={t("logs.detail.complexityTier")} defaultOpen={defaultOpen || hasActive} testId="complexity-tier-filter-toggle">
-			{tiers.map(({ value, label }) => (
-				<CheckboxFilterItem
-					key={value}
-					labelClassName="capitalize"
-					label={label}
-					checked={(filters.complexity_tiers || []).includes(value)}
-					onCheckedChange={() => {
-						const current = filters.complexity_tiers || [];
-						const next = current.includes(value) ? current.filter((t) => t !== value) : [...current, value];
-						onFiltersChange({ ...filters, complexity_tiers: next });
-					}}
-					testId={`complexity-tier-filter-checkbox-${value.toLowerCase()}`}
-				/>
-			))}
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// ComplexityMechanismFilter – static enum, no fetch (mechanisms are a closed value set)
-// ---------------------------------------------------------------------------
-
-function ComplexityMechanismFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.complexity_mechanisms || []).length > 0;
-	return (
-		<FilterSection
-			title={t("logs.detail.complexityMechanism")}
-			defaultOpen={defaultOpen || hasActive}
-			testId="complexity-mechanism-filter-toggle"
-		>
-			{COMPLEXITY_MECHANISM_VALUES.map((mechanism) => (
-				<CheckboxFilterItem
-					key={mechanism}
-					label={COMPLEXITY_MECHANISM_LABELS[mechanism] ?? mechanism}
-					checked={(filters.complexity_mechanisms || []).includes(mechanism)}
-					onCheckedChange={() => {
-						const current = filters.complexity_mechanisms || [];
-						const next = current.includes(mechanism) ? current.filter((m) => m !== mechanism) : [...current, mechanism];
-						onFiltersChange({ ...filters, complexity_mechanisms: next });
-					}}
-					testId={`complexity-mechanism-filter-checkbox-${mechanism}`}
-				/>
-			))}
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
 // RequestSessionFilter
 // ---------------------------------------------------------------------------
 
@@ -1190,297 +943,6 @@ function SessionFilter({ filters, onFiltersChange, defaultOpen }: FilterComponen
 					autoFocus
 				/>
 			</div>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// UserFilter
-// ---------------------------------------------------------------------------
-
-function UserFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.user_ids || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["users"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableUsers = filterData?.users || [];
-	const items = useMemo(() => {
-		const seen = new Set(availableUsers.map((u) => u.id));
-		const extras = (filters.user_ids || []).filter((id) => !seen.has(id));
-		return [...availableUsers.map((u) => ({ key: u.id, label: u.name || u.id })), ...extras.map((id) => ({ key: id, label: id }))];
-	}, [availableUsers, filters.user_ids]);
-
-	if (!isUninitialized && !isLoading && availableUsers.length === 0 && !hasActive && !opened) return null;
-
-	return (
-		<FilterSection
-			title={t("labels.user")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="user-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchOrAddAUser")}
-				items={items}
-				allowCustom
-				isSelected={(id) => (filters.user_ids || []).includes(id)}
-				onToggle={(id) => {
-					const current = filters.user_ids || [];
-					const next = current.includes(id) ? current.filter((u) => u !== id) : [...current, id];
-					onFiltersChange({ ...filters, user_ids: next });
-				}}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="user-filter"
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// TeamFilter
-// ---------------------------------------------------------------------------
-
-function TeamFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.team_ids || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["teams"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableTeams = filterData?.teams || [];
-	const nameToIds = useMemo(() => groupByName(availableTeams), [availableTeams]);
-
-	if (!isUninitialized && !isLoading && availableTeams.length === 0 && !hasActive && !opened) return null;
-
-	const toggle = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.team_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
-		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, team_ids: next });
-	};
-
-	const isSelected = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.team_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
-	};
-
-	return (
-		<FilterSection
-			title={t("mcpLogs.detail.teams")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="teams-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchOrAddATeam")}
-				items={dedup(availableTeams).map((name) => ({ key: name, label: name }))}
-				isSelected={isSelected}
-				onToggle={toggle}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="teams-filter"
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// CustomerFilter
-// ---------------------------------------------------------------------------
-
-function CustomerFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.customer_ids || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["customers"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableCustomers = filterData?.customers || [];
-	const nameToIds = useMemo(() => groupByName(availableCustomers), [availableCustomers]);
-
-	if (!isUninitialized && !isLoading && availableCustomers.length === 0 && !hasActive && !opened) return null;
-
-	const toggle = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.customer_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
-		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, customer_ids: next });
-	};
-
-	const isSelected = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.customer_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
-	};
-
-	return (
-		<FilterSection
-			title={t("mcpLogs.detail.customers")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="customers-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchOrAddACustomer")}
-				items={dedup(availableCustomers).map((name) => ({ key: name, label: name }))}
-				allowCustom
-				isSelected={isSelected}
-				onToggle={toggle}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="customers-filter"
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// BusinessUnitFilter
-// ---------------------------------------------------------------------------
-
-function BusinessUnitFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.business_unit_ids || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["business_units"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableBusinessUnits = filterData?.business_units || [];
-	const nameToIds = useMemo(() => groupByName(availableBusinessUnits), [availableBusinessUnits]);
-
-	if (!isUninitialized && !isLoading && availableBusinessUnits.length === 0 && !hasActive && !opened) return null;
-
-	const toggle = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.business_unit_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
-		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, business_unit_ids: next });
-	};
-
-	const isSelected = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.business_unit_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
-	};
-
-	return (
-		<FilterSection
-			title={t("mcpLogs.detail.businessUnits")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="business-units-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchOrAddABusinessUnit")}
-				items={dedup(availableBusinessUnits).map((name) => ({ key: name, label: name }))}
-				allowCustom
-				isSelected={isSelected}
-				onToggle={toggle}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="business-units-filter"
-			/>
-		</FilterSection>
-	);
-}
-
-// ---------------------------------------------------------------------------
-// ProjectFilter
-// ---------------------------------------------------------------------------
-
-function ProjectFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const hasActive = (filters.project_ids || []).length > 0;
-	const [opened, setOpened] = useState(defaultOpen || hasActive);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const [searchQuery, setSearchQuery] = useState("");
-	const {
-		data: filterData,
-		isUninitialized,
-		isLoading,
-		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["projects"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableProjects = filterData?.projects || [];
-	const nameToIds = useMemo(() => groupByName(availableProjects), [availableProjects]);
-
-	if (!isUninitialized && !isLoading && availableProjects.length === 0 && !hasActive && !opened) return null;
-
-	const toggle = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.project_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
-		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, project_ids: next });
-	};
-
-	const isSelected = (name: string) => {
-		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.project_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
-	};
-
-	return (
-		<FilterSection
-			title={t("mcpLogs.detail.projects")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="projects-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchOrAddAProject")}
-				items={dedup(availableProjects).map((name) => ({ key: name, label: name }))}
-				allowCustom
-				isSelected={isSelected}
-				onToggle={toggle}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="projects-filter"
-			/>
 		</FilterSection>
 	);
 }

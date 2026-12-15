@@ -41,7 +41,6 @@ function formatTitlePart(part: string) {
  * getRouteTitleI18nKey maps the same paths to shell.json keys for live UI.
  */
 const routeTitleOverrides: Record<string, string> = {
-	"/workspace/adaptive-routing/settings": "Adaptive Routing Settings",
 	"/workspace/agent-logs": "Agent Logs",
 	"/workspace/alerting/channels": "Alert Channels",
 	"/workspace/alerting/history": "Alert History",
@@ -64,12 +63,10 @@ const routeTitleOverrides: Record<string, string> = {
 	"/workspace/observability": "Observability Connectors",
 	"/workspace/prompt-repo": "Prompt Repository",
 	"/workspace/providers": "Model Providers",
-	"/workspace/routing-rules/tree": "Routing Tree",
 	"/workspace/scim": "User Provisioning",
 };
 
 const routeTitleI18nKeys: Partial<Record<string, ParseKeys<"shell">>> = {
-	"/workspace/adaptive-routing/settings": "titles.adaptiveRoutingSettings",
 	"/workspace/alerting/channels": "titles.alertChannels",
 	"/workspace/alerting/history": "titles.alertHistory",
 	"/workspace/alerting/rules": "titles.alertRules",
@@ -87,7 +84,6 @@ const routeTitleI18nKeys: Partial<Record<string, ParseKeys<"shell">>> = {
 	"/workspace/observability": "titles.observabilityConnectors",
 	"/workspace/prompt-repo": "titles.promptRepository",
 	"/workspace/providers": "titles.modelProviders",
-	"/workspace/routing-rules/tree": "titles.routingTree",
 	"/workspace/scim": "titles.userProvisioning",
 };
 

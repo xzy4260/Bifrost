@@ -341,6 +341,9 @@
 			"canonicalModel": "Canonical Model",
 			"modelFamily": "Model Family",
 			"servedByFallback": "Served By (fallback)",
+			"routingGroup": "Routing group",
+			"requestedModel": "Requested model (routing group)",
+			"servedByRouting": "Actually served by",
 			"servedModel": "Served Model",
 			"stopReason": "Stop Reason",
 			"parentRequestID": "Parent Request ID",
@@ -818,7 +821,9 @@
 				"maxCost": "max cost {{value}}"
 			}
 		},
-		"batchMixedModel": "mixed"
+		"batchMixedModel": "mixed",
+		"routingGroupLine": "Routing group {{group}} · requested {{requested}}",
+		"routingResolved": "Requested {{requested}} → actually served {{served}}"
 	},
 	"relayLogs": {
 		"fields": {

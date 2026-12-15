@@ -339,13 +339,13 @@ describe("getMessage", () => {
 describe("createColumns translations", () => {
 	it("uses the current locale when no translator is supplied", async () => {
 		try {
-			for (const [locale, project] of [
-				["en", "Project"],
-				["zh-CN", "项目"],
+			for (const [locale, virtualKey] of [
+				["en", "Virtual Key"],
+				["zh-CN", "Key"],
 			]) {
 				await i18n.changeLanguage(locale);
 				const columns = createColumns(() => {});
-				expect(columns.find((column) => column.id === "project")?.header).toBe(project);
+				expect(columns.find((column) => column.id === "virtual_key")?.header).toBe(virtualKey);
 				expect(columns.some((column) => typeof column.header === "string" && /^(logs|labels)\./.test(column.header))).toBe(false);
 			}
 		} finally {

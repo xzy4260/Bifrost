@@ -745,14 +745,45 @@ export const createColumns = (
 				const model = row.original.model || batchAccountingDisplay(row.original)?.model;
 				const canonicalModel = row.original.canonical_model_name;
 				const modelLabel = canonicalModel && canonicalModel !== model ? `${canonicalModel} (${model})` : model;
+				// A request naming a routing group was rewritten to the member that
+				// served it before it was logged, so a routed row is shown as
+				// "group → provider/model": the arrow keeps both halves visible
+				// instead of leaving only the model that actually ran.
+				const routing = row.original.routing_metadata;
+				const routeGroup = routing?.route_group_name;
+				const servedProvider = routing?.served_provider || (provider ? String(provider) : "");
+				const servedTarget = routing?.served_model ? `${servedProvider}/${routing.served_model}` : "";
 				return (
 					<div className="flex min-w-0 items-center gap-2">
 						{provider ? <RenderProviderIcon provider={provider as ProviderIconType} size="xs" /> : null}
 						<div className="flex min-w-0 flex-col leading-tight">
-							<TruncatedLabel truncateFrom="start" className="font-mono text-[12px]">
-								{modelLabel || t("labels.nA")}
-							</TruncatedLabel>
-							<span className="text-muted-foreground truncate text-[10.5px]">{provider ? getProviderLabel(provider) : t("labels.nA")}</span>
+							{routeGroup ? (
+								<TruncatedLabel
+									truncateFrom="start"
+									className="font-mono text-[12px]"
+									tooltip={t("logs.routingResolved", {
+										requested: routing?.requested_model || routeGroup,
+										served: servedTarget || t("labels.nA"),
+									})}
+								>
+									{`${routeGroup} → ${servedTarget || routing?.requested_model || t("labels.nA")}`}
+								</TruncatedLabel>
+							) : (
+								<TruncatedLabel truncateFrom="start" className="font-mono text-[12px]">
+									{modelLabel || t("labels.nA")}
+								</TruncatedLabel>
+							)}
+							{routeGroup ? (
+								<span className="text-muted-foreground truncate text-[10.5px]">
+									{routing?.requested_model
+										? t("logs.routingGroupLine", { group: routeGroup, requested: routing.requested_model })
+										: provider
+											? getProviderLabel(provider)
+											: t("labels.nA")}
+								</span>
+							) : (
+								<span className="text-muted-foreground truncate text-[10.5px]">{provider ? getProviderLabel(provider) : t("labels.nA")}</span>
+							)}
 						</div>
 					</div>
 				);
@@ -900,63 +931,6 @@ export const createColumns = (
 			header: t("labels.virtualKey"),
 			size: 170,
 			cell: ({ row }) => <AttributionCell name={row.original.virtual_key_name} id={row.original.virtual_key_id} />,
-		},
-		{
-			id: "routing_rule",
-			header: t("labels.routingRule"),
-			size: 170,
-			cell: ({ row }) => <AttributionCell name={row.original.routing_rule_name} id={row.original.routing_rule_id} />,
-		},
-		{
-			id: "team",
-			header: t("labels.team"),
-			size: 150,
-			cell: ({ row }) => (
-				<AttributionCell
-					names={row.original.team_names}
-					name={row.original.team_name}
-					ids={row.original.team_ids}
-					id={row.original.team_id}
-				/>
-			),
-		},
-		{
-			id: "customer",
-			header: t("labels.customer"),
-			size: 150,
-			cell: ({ row }) => (
-				<AttributionCell
-					names={row.original.customer_names}
-					name={row.original.customer_name}
-					ids={row.original.customer_ids}
-					id={row.original.customer_id}
-				/>
-			),
-		},
-		{
-			id: "user",
-			header: t("labels.user"),
-			size: 150,
-			cell: ({ row }) => <AttributionCell name={row.original.user_name} id={row.original.user_id} />,
-		},
-		{
-			id: "business_unit",
-			header: t("labels.businessUnit"),
-			size: 150,
-			cell: ({ row }) => (
-				<AttributionCell
-					names={row.original.business_unit_names}
-					name={row.original.business_unit_name}
-					ids={row.original.business_unit_ids}
-					id={row.original.business_unit_id}
-				/>
-			),
-		},
-		{
-			id: "project",
-			header: t("labels.project"),
-			size: 150,
-			cell: ({ row }) => <AttributionCell name={row.original.project_name} id={row.original.project_id} />,
 		},
 	];
 

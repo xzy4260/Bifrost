@@ -34,22 +34,17 @@ import { MESSAGE_ROLES, useMessageRoleFilterPreference } from "@/lib/hooks/useMe
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import i18n, { getLocale } from "@/lib/i18n";
-import { ProviderIconType, RenderProviderIcon, RoutingEngineUsedIcons } from "@/lib/constants/icons";
+import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import {
-	ComplexityTierColors,
 	getProviderLabel,
 	logAppDisplayName,
 	mapAppToClientApp,
 	mapUserAgentToApp,
 	RequestTypeColors,
 	getRequestTypeLabel,
-	RoutingEngineUsedColors,
-	getRoutingEngineLabel,
 	Status,
 } from "@/lib/constants/logs";
-import { getLogRoutingPanel } from "@/lib/registries/logs";
 import { useGetLogsQuery, useGetProvidersQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
-import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/complexityRouter";
 import {
 	BatchRequestCounts,
 	ContentBlock,
@@ -60,7 +55,6 @@ import {
 	ResponsesMessage,
 } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
-import { LOG_LEVEL_BADGE_CLASSES, meetsMinLogLevel, type LogLevel } from "@/lib/utils/logLevel";
 import { downloadAsJson } from "@/lib/utils/browser-download";
 import {
 	GUARDRAIL_MATCH_ACTION_BADGE,
@@ -82,12 +76,11 @@ import { toast } from "sonner";
 import BlockHeader from "../views/blockHeader";
 import { LogErrorCard } from "../views/logErrorCard";
 import { CopyInlineButton, HeroStat, StatusPill, statusCodeBadgeClass } from "../views/logHeroStat";
-import { FallbackChainBanner, FallbackChainTimeline, useFallbackChain } from "../views/fallbackChain";
+import { FallbackChainBanner, useFallbackChain } from "../views/fallbackChain";
 import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
-import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
 import PassthroughTag from "../views/passthroughTag";
@@ -104,7 +97,6 @@ import {
 	isExternalGuardrailCall,
 	nextSessionLookupStart,
 	isShownMetadataKey,
-	parseRoutingDecisionLine,
 	pickNextSessionLog,
 	resolveRawJsonNoticeState,
 	isParsedPassthroughLog,
@@ -402,103 +394,6 @@ const decisionRoleLabel = (requestType: string | undefined, role: MessageRole): 
 	return undefined;
 };
 
-// deriveComplexityRouting returns the complexity tier / classification mechanism /
-// raw score behind a routing decision. Rows written since the structured columns
-// exist carry them directly; older rows fall back to parsing the prose routing
-// log lines ("Complexity: tier=X score=Y words=Z" / "Complexity analysis skipped").
-// REASONING only exists in that historical prose: the tier was merged into
-// COMPLEX, but old rows keep recording what the router actually decided.
-function deriveComplexityRouting(log: LogEntry): {
-	tier?: string;
-	mechanism?: string;
-	score?: number;
-} {
-	if (log.complexity_tier || log.complexity_mechanism || log.complexity_score !== undefined) {
-		return {
-			tier: log.complexity_tier,
-			mechanism: log.complexity_mechanism,
-			score: log.complexity_score,
-		};
-	}
-	const m = log.routing_engine_logs?.match(/Complexity: tier=(SIMPLE|MEDIUM|COMPLEX|REASONING) score=([0-9.]+)/);
-	if (m) {
-		return { tier: m[1], mechanism: "lexical", score: Number(m[2]) };
-	}
-	if (log.routing_engine_logs?.includes("Complexity analysis skipped")) {
-		return { mechanism: "skipped" };
-	}
-	return {};
-}
-
-function RoutingDecisionLogs({ logs }: { logs: string }) {
-	const { t } = useTranslation("observability");
-	const { copy } = useCopyToClipboard({ successMessage: t("labels.copied") });
-	const [minLevel, setMinLevel] = useState<LogLevel>("debug");
-	const lines = useMemo(
-		() =>
-			logs
-				.split("\n")
-				.filter((line) => line.trim())
-				.map(parseRoutingDecisionLine),
-		[logs],
-	);
-	// Rows written before the level was recorded carry none, so there is nothing to filter on.
-	const hasLevels = lines.some((line) => line.level !== null);
-	const visible = hasLevels ? lines.filter((line) => meetsMinLogLevel(line.level, minLevel)) : lines;
-
-	return (
-		<div className="w-full rounded-sm border">
-			<div className="flex items-center justify-between gap-3 border-b py-2 pl-6">
-				<div className="text-sm font-medium">{t("logs.routingDecisionLogs")}</div>
-				<div className="flex items-center gap-1">
-					{hasLevels && <LogLevelTabs value={minLevel} onChange={setMinLevel} testId="routing-logs-level-filter" />}
-					<button
-						type="button"
-						onClick={() => copy(logs)}
-						className="text-muted-foreground mx-2 flex h-6 items-center rounded px-1 py-1 hover:text-black dark:hover:text-white"
-					>
-						<Copy className="h-3 w-3" />
-					</button>
-				</div>
-			</div>
-			<div>
-				{visible.length === 0 ? (
-					<div className="text-muted-foreground px-4 py-3 text-center text-xs">
-						{t("logs.detail.noRoutingAtLevel", { level: minLevel })}
-					</div>
-				) : (
-					visible.map((line, i) => (
-						<div key={i} className="flex items-start gap-3 border-b px-4 py-1.5 font-mono text-xs last:border-b-0">
-							{line.timestamp != null ? (
-								<span className="text-muted-foreground shrink-0">{format(new Date(line.timestamp), "HH:mm:ss.SSS")}</span>
-							) : null}
-							{line.engine ? (
-								<span
-									className={cn(
-										"inline-block w-24 shrink-0 rounded px-1.5 py-0.5 text-center text-[10px] font-semibold uppercase",
-										RoutingEngineUsedColors[line.engine as keyof typeof RoutingEngineUsedColors] ??
-											"bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300",
-									)}
-								>
-									{getRoutingEngineLabel(line.engine, t)}
-								</span>
-							) : null}
-							{line.level ? (
-								<span
-									className={cn("shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase", LOG_LEVEL_BADGE_CLASSES[line.level])}
-								>
-									{line.level}
-								</span>
-							) : null}
-							<span className="break-words whitespace-pre-wrap">{line.message}</span>
-						</div>
-					))
-				)}
-			</div>
-		</div>
-	);
-}
-
 // A response that ends on a tool call the caller runs itself (an agent loop, any
 // Responses client) has no result in this row: the caller executes the tool and, if
 // it carries on, sends the output with a later request. Point at the next row in the
@@ -772,10 +667,7 @@ export function LogDetailView({
 	const detectedAppIcon = log.app && detectedApp ? customAppIcons[log.app] || detectedApp.icon : detectedApp?.icon;
 	const detectedAppLabel = detectedApp ? logAppDisplayName(detectedApp, log.user_agent) : "";
 	const showTabs = !isContainer;
-	const complexityRouting = deriveComplexityRouting(log);
 	const fallbackChain = useFallbackChain(log);
-	// A downstream build can draw its own routing record at the top of the Routing tab.
-	const RoutingPanel = getLogRoutingPanel();
 	const isPassthrough = isPassthroughLog(log);
 	const judgeGuardrailCost = log.cost_breakdown?.additional_cost_details?.guardrail_cost ?? 0;
 	const externalGuardrailCost = getExternalGuardrailCost(log.guardrail_debug?.judge_calls);
@@ -977,11 +869,10 @@ export function LogDetailView({
 		showBatchDetailsTab && "details",
 		showTabs && !isBatch && "messages",
 		showTabs && showToolsTab && "tools",
-		showTabs && "routing",
 		"plugins",
 		showRawTab && "raw",
 	].filter((t): t is string => Boolean(t));
-	const defaultTab = showBatchDetailsTab ? "details" : showTabs && !isBatch ? "messages" : showTabs ? "routing" : "plugins";
+	const defaultTab = showBatchDetailsTab ? "details" : showTabs && !isBatch ? "messages" : "plugins";
 	const activeTab = tabParam && availableTabs.includes(tabParam) ? tabParam : defaultTab;
 
 	return loading ? (
@@ -1112,17 +1003,6 @@ export function LogDetailView({
 										{statusCode}
 									</Badge>
 								)}
-								{log.routing_rule && (
-									<Link
-										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-										data-testid="logdetails-header-routing-rule-link"
-									>
-										<Badge variant="outline" className="bg-card text-muted-foreground rounded-sm px-2 py-0.5 font-normal hover:underline">
-											{t("logs.detail.rule")}: {log.routing_rule.name}
-										</Badge>
-									</Link>
-								)}
 								{log.metadata?.isAsyncRequest ? (
 									<Badge variant="outline" className="rounded-sm bg-teal-100 px-2 py-0.5 text-teal-800 dark:bg-teal-900 dark:text-teal-200">
 										{t("logs.detail.async")}
@@ -1202,21 +1082,6 @@ export function LogDetailView({
 									</div>
 									<code className="text-foreground truncate font-mono text-[13px]">{log.cache_debug.cache_id}</code>
 									<CopyInlineButton text={log.cache_debug.cache_id} testId="logdetails-copy-cache-id-button" />
-								</div>
-							)}
-							{log.routing_rule && (
-								<div className="mt-1 flex items-center gap-2">
-									<div className="text-muted-foreground w-24 shrink-0 text-[10.5px] font-semibold tracking-wider uppercase">
-										{t("logs.detail.rule")}
-									</div>
-									<Link
-										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-										className="truncate text-[13px] font-medium text-blue-600 hover:underline dark:text-blue-400"
-										data-testid="logdetails-header-rule-link"
-									>
-										&ldquo;{log.routing_rule.name}&rdquo;
-									</Link>
 								</div>
 							)}
 							{log.selected_key && (
@@ -1426,6 +1291,31 @@ export function LogDetailView({
 									}
 								/>
 								{!isContainer && <LogEntryDetailsView className="w-full" label={t("labels.model")} value={log.model} />}
+								{!isContainer && log.routing_metadata?.route_group_name && (
+									<LogEntryDetailsView
+										className="w-full"
+										label={t("logs.detail.routingGroup")}
+										value={
+											<Badge variant="secondary" className="max-w-full truncate">
+												{log.routing_metadata.route_group_name}
+											</Badge>
+										}
+									/>
+								)}
+								{!isContainer && log.routing_metadata?.requested_model && (
+									<LogEntryDetailsView
+										className="w-full"
+										label={t("logs.detail.requestedModel")}
+										value={log.routing_metadata.requested_model}
+									/>
+								)}
+								{!isContainer && log.routing_metadata?.served_model && (
+									<LogEntryDetailsView
+										className="w-full"
+										label={t("logs.detail.servedByRouting")}
+										value={`${log.routing_metadata.served_provider ?? log.provider}/${log.routing_metadata.served_model}`}
+									/>
+								)}
 								{!isContainer && log.alias && <LogEntryDetailsView className="w-full" label={t("logs.detail.alias")} value={log.alias} />}
 								{!isContainer && log.canonical_model_name && (
 									<LogEntryDetailsView className="w-full" label={t("logs.detail.canonicalModel")} value={log.canonical_model_name} />
@@ -1617,126 +1507,6 @@ export function LogDetailView({
 								{log.number_of_retries > 0 && (
 									<LogEntryDetailsView className="w-full" label={t("logs.detail.numberOfRetries")} value={log.number_of_retries} />
 								)}
-								{(log.team_ids?.length || log.team_id) && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={(log.team_ids?.length ?? 0) > 1 ? t("mcpLogs.detail.teams") : t("labels.team")}
-										value={
-											<span className="inline-flex flex-wrap gap-x-1">
-												{(log.team_ids?.length
-													? log.team_ids.map((id, i) => ({ id, name: log.team_names?.[i] || id }))
-													: [{ id: log.team_id!, name: log.team_name || log.team_id! }]
-												).map((t, i, arr) => (
-													<Link
-														key={t.id}
-														to="/workspace/logs"
-														search={(prev) => ({ ...prev, offset: 0, selected_log: "", team_ids: [t.id] })}
-														className="text-blue-600 hover:underline dark:text-blue-400"
-														data-testid={`logdetails-team-link-${t.id}`}
-													>
-														{t.name}
-														{i < arr.length - 1 ? "," : ""}
-													</Link>
-												))}
-											</span>
-										}
-									/>
-								)}
-								{(log.customer_ids?.length || log.customer_id) && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={(log.customer_ids?.length ?? 0) > 1 ? t("mcpLogs.detail.customers") : t("labels.customer")}
-										value={
-											<span className="inline-flex flex-wrap gap-x-1">
-												{(log.customer_ids?.length
-													? log.customer_ids.map((id, i) => ({ id, name: log.customer_names?.[i] || id }))
-													: [{ id: log.customer_id!, name: log.customer_name || log.customer_id! }]
-												).map((c, i, arr) => (
-													<Link
-														key={c.id}
-														to="/workspace/logs"
-														search={(prev) => ({ ...prev, offset: 0, selected_log: "", customer_ids: [c.id] })}
-														className="text-blue-600 hover:underline dark:text-blue-400"
-														data-testid={`logdetails-customer-link-${c.id}`}
-													>
-														{c.name}
-														{i < arr.length - 1 ? "," : ""}
-													</Link>
-												))}
-											</span>
-										}
-									/>
-								)}
-								{(log.business_unit_ids?.length || log.business_unit_id) && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={(log.business_unit_ids?.length ?? 0) > 1 ? t("mcpLogs.detail.businessUnits") : t("labels.businessUnit")}
-										value={
-											<span className="inline-flex flex-wrap gap-x-1">
-												{(log.business_unit_ids?.length
-													? log.business_unit_ids.map((id, i) => ({ id, name: log.business_unit_names?.[i] || id }))
-													: [{ id: log.business_unit_id!, name: log.business_unit_name || log.business_unit_id! }]
-												).map((b, i, arr) => (
-													<Link
-														key={b.id}
-														to="/workspace/logs"
-														search={(prev) => ({ ...prev, offset: 0, selected_log: "", business_unit_ids: [b.id] })}
-														className="text-blue-600 hover:underline dark:text-blue-400"
-														data-testid={`logdetails-business-unit-link-${b.id}`}
-													>
-														{b.name}
-														{i < arr.length - 1 ? "," : ""}
-													</Link>
-												))}
-											</span>
-										}
-									/>
-								)}
-								{log.project_id && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.project")}
-										value={
-											<Link
-												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", project_ids: [log.project_id!] })}
-												className="text-blue-600 hover:underline dark:text-blue-400"
-												data-testid={`logdetails-project-link-${log.project_id}`}
-											>
-												{log.project_name || log.project_id}
-											</Link>
-										}
-									/>
-								)}
-								{log.user_id && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.user")}
-										value={
-											<Tooltip>
-												<TooltipTrigger asChild>
-													<Link
-														to="/workspace/logs"
-														search={(prev) => ({ ...prev, offset: 0, selected_log: "", user_ids: [log.user_id] })}
-														className={`block max-w-full min-w-0 cursor-pointer truncate text-sm font-normal text-blue-600 underline-offset-2 hover:underline dark:text-blue-400${log.user_name ? "" : " font-mono"}`}
-														data-testid="logdetails-user-link"
-													>
-														{log.user_name || log.user_id}
-													</Link>
-												</TooltipTrigger>
-												<TooltipContent sideOffset={6}>{log.user_name ? log.user_id : t("logs.detail.filterByUser")}</TooltipContent>
-											</Tooltip>
-										}
-									/>
-								)}
-								{log.user_email && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.userEmail")}
-										valueTooltip={log.user_email}
-										value={<span data-testid="logdetails-user-email">{log.user_email}</span>}
-									/>
-								)}
 								{log.fallback_index > 0 && (
 									<LogEntryDetailsView className="w-full" label={t("logs.detail.fallbackIndex")} value={log.fallback_index} />
 								)}
@@ -1754,93 +1524,6 @@ export function LogDetailView({
 												{log.virtual_key.name}
 											</Link>
 										}
-									/>
-								)}
-								{log.routing_engines_used && log.routing_engines_used.length > 0 && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("logs.detail.routingEnginesUsed")}
-										value={
-											<div className="flex flex-wrap gap-2">
-												{log.routing_engines_used.map((engine) => (
-													<Badge
-														key={engine}
-														className={cn(
-															"border-0 py-1 uppercase",
-															RoutingEngineUsedColors[engine as keyof typeof RoutingEngineUsedColors] ?? "bg-gray-100 text-gray-800",
-														)}
-													>
-														<div className="flex items-center gap-2">
-															{RoutingEngineUsedIcons[engine as keyof typeof RoutingEngineUsedIcons]?.({ className: "h-3.5 w-3.5" })}
-															<span>{getRoutingEngineLabel(engine, t)}</span>{" "}
-														</div>
-													</Badge>
-												))}
-											</div>
-										}
-									/>
-								)}
-								{log.routing_rule && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.routingRule")}
-										value={
-											<Link
-												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-												className="text-blue-600 hover:underline dark:text-blue-400"
-												data-testid="logdetails-routing-rule-link"
-											>
-												{log.routing_rule.name}
-											</Link>
-										}
-									/>
-								)}
-								{log.model_router_id && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.modelRouter")}
-										value={
-											<Link
-												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", model_router_ids: [log.model_router_id!] })}
-												className="text-blue-600 hover:underline dark:text-blue-400"
-												data-testid="logdetails-model-router-link"
-											>
-												{log.model_router_name || log.model_router_id}
-											</Link>
-										}
-									/>
-								)}
-								{complexityRouting.tier && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("logs.detail.complexityTier")}
-										value={
-											<Badge
-												className={cn(
-													"border-0 py-1 uppercase",
-													ComplexityTierColors[complexityRouting.tier as keyof typeof ComplexityTierColors] ?? "bg-gray-100 text-gray-800",
-												)}
-												data-testid="logdetails-complexity-tier-badge"
-											>
-												{complexityRouting.tier}
-											</Badge>
-										}
-									/>
-								)}
-								{complexityRouting.mechanism && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("logs.detail.complexityMechanism")}
-										value={COMPLEXITY_MECHANISM_LABELS[complexityRouting.mechanism] ?? complexityRouting.mechanism}
-									/>
-								)}
-								{complexityRouting.score !== undefined && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("logs.detail.complexityScore")}
-										value={complexityRouting.score.toFixed(2)}
 									/>
 								)}
 								{(log.params as any)?.audio && (
@@ -2641,16 +2324,6 @@ export function LogDetailView({
 								) : null}
 							</TabsTrigger>
 						)}
-						{showTabs && (
-							<TabsTrigger value="routing" className="px-3">
-								{t("logs.detail.routing")}
-								{log.routing_engine_logs ? (
-									<span className="bg-background text-muted-foreground ml-1.5 rounded-sm border px-2 py-0.5 text-[10px] tabular-nums">
-										{log.routing_engine_logs.split("\n").filter(Boolean).length}
-									</span>
-								) : null}
-							</TabsTrigger>
-						)}
 						<TabsTrigger value="plugins" className="px-3">
 							{t("mcpLogs.pluginLogs")}
 							{pluginLogCount > 0 ? (
@@ -3395,57 +3068,6 @@ export function LogDetailView({
 						{!toolsParameter && !log.params?.instructions && (
 							<div className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm">
 								{t("logs.detail.noToolsOrInstructionsOnThisRequest")}
-							</div>
-						)}
-					</TabsContent>
-
-					<TabsContent value="routing" className="space-y-3">
-						{fallbackChain && <FallbackChainTimeline chain={fallbackChain} currentId={log.id} onOpenLog={onOpenLog} />}
-						{RoutingPanel && <RoutingPanel log={log} />}
-						{log.attempt_trail && log.attempt_trail.length > 1 && (
-							<CollapsibleBox
-								title={t("logs.detail.attemptTrail", { count: log.attempt_trail.length })}
-								onCopy={() => JSON.stringify(log.attempt_trail, null, 2)}
-							>
-								<div className="overflow-x-auto px-4 py-3 md:px-6">
-									<table className="w-full border-collapse text-xs">
-										<thead>
-											<tr className="border-border text-muted-foreground border-b">
-												<th className="py-1 pr-6 text-left font-medium">#</th>
-												<th className="py-1 pr-6 text-left font-medium">{t("mcpLogs.detail.key")}</th>
-												<th className="py-1 text-left font-medium">{t("mcpLogs.result")}</th>
-											</tr>
-										</thead>
-										<tbody>
-											{log.attempt_trail.map((record) => (
-												<tr key={record.attempt} className="border-border/50 border-b last:border-0">
-													<td className="text-muted-foreground py-1.5 pr-6 tabular-nums">{record.attempt + 1}</td>
-													<td className="py-1.5 pr-6 font-mono">{record.key_name || record.key_id}</td>
-													<td className="py-1.5">
-														{record.fail_reason ? (
-															<span className="text-destructive">{record.fail_reason}</span>
-														) : record.failure_class ? (
-															// An attempt that ended without failing the key, such as a caller's cancellation.
-															<span className="text-muted-foreground">{record.failure_class}</span>
-														) : (
-															<span className="text-chart-success-ink">{t("labels.success")}</span>
-														)}
-														{record.status_code ? (
-															<span className="text-muted-foreground tabular-nums"> · {record.status_code}</span>
-														) : null}
-													</td>
-												</tr>
-											))}
-										</tbody>
-									</table>
-								</div>
-							</CollapsibleBox>
-						)}
-						{log.routing_engine_logs ? (
-							<RoutingDecisionLogs logs={log.routing_engine_logs} />
-						) : (
-							<div className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm">
-								{t("logs.detail.noRoutingLogsForThisRequest")}{" "}
 							</div>
 						)}
 					</TabsContent>

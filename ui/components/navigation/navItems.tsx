@@ -14,13 +14,13 @@ import {
 	Flag,
 	FolderGit,
 	Gavel,
-	GitCompareArrows,
 	Globe,
 	Hexagon,
 	History,
 	House,
 	KeyRound,
 	LaptopMinimalCheck,
+	Layers,
 	LayoutGrid,
 	Logs,
 	Megaphone,
@@ -33,9 +33,7 @@ import {
 	Settings,
 	Settings2Icon,
 	ShieldCheck,
-	Shuffle,
 	Siren,
-	Split,
 	SquareTerminal,
 	Telescope,
 	ToolCase,
@@ -107,13 +105,10 @@ export function useNavItems(): NavItem[] {
 	const hasAuditLogsAccess = useRbac(RbacResource.AuditLogs, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
-	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
-	const hasRoutersAccess = useRbac(RbacResource.Routers, RbacOperation.View);
 	const hasGuardrailsProvidersAccess = useRbac(RbacResource.GuardrailsProviders, RbacOperation.View);
 	const hasGuardrailsConfigAccess = useRbac(RbacResource.GuardrailsConfig, RbacOperation.View);
 	const hasCircuitBreakerAccess = useRbac(RbacResource.CircuitBreaker, RbacOperation.View);
 	const hasClusterConfigAccess = useRbac(RbacResource.Cluster, RbacOperation.View);
-	const isAdaptiveRoutingAllowed = useRbac(RbacResource.AdaptiveRouter, RbacOperation.View);
 	const hasSettingsAccess = useRbac(RbacResource.Settings, RbacOperation.View);
 	const hasFeatureFlagsAccess = useRbac(RbacResource.FeatureFlags, RbacOperation.View);
 	const hasAPIKeyAccess = useRbac(RbacResource.APIKeys, RbacOperation.View);
@@ -161,6 +156,14 @@ export function useNavItems(): NavItem[] {
 						url: "/workspace/dashboard",
 						icon: ChartColumnBig,
 						hasAccess: hasDashboardAccess,
+					},
+					{
+						id: "observability.routing-routes",
+						title: t("nav.routingRoutes"),
+						url: "/workspace/routing-routes",
+						icon: Waypoints,
+						description: t("navDesc.routingRoutes"),
+						hasAccess: hasModelProvidersAccess || hasObservabilityAccess,
 					},
 					{
 						id: "observability.llm-logs",
@@ -231,26 +234,12 @@ export function useNavItems(): NavItem[] {
 						hasAccess: hasModelProvidersAccess,
 					},
 					{
-						id: "models.routing-rules",
-						title: t("nav.routingRules"),
-						url: "/workspace/routing-rules",
-						icon: Network,
-						hasAccess: hasRoutingRulesAccess,
-					},
-					{
-						id: "models.complexity-router",
-						title: t("nav.complexityRouter"),
-						url: "/workspace/complexity-router",
-						icon: GitCompareArrows,
-						// The Complexity Router APIs are gated on Governance.
-						hasAccess: hasGovernanceLegacyAccess,
-					},
-					{
-						id: "models.routers",
-						title: t("nav.routers"),
-						url: "/workspace/model-routers",
-						icon: Split,
-						hasAccess: hasRoutersAccess,
+						id: "models.routing-groups",
+						title: t("nav.routingGroups"),
+						url: "/workspace/routing-groups",
+						icon: Layers,
+						description: t("navDesc.routingGroups"),
+						hasAccess: hasModelProvidersAccess,
 					},
 					{
 						id: "models.circuit-breaker",
@@ -259,13 +248,6 @@ export function useNavItems(): NavItem[] {
 						enterpriseOnly: true,
 						icon: CircuitBoard,
 						hasAccess: hasCircuitBreakerAccess,
-					},
-					{
-						id: "models.settings",
-						title: t("nav.modelSettings"),
-						url: "/workspace/custom-pricing",
-						icon: Settings,
-						hasAccess: hasSettingsAccess,
 					},
 				],
 			},
@@ -526,38 +508,6 @@ export function useNavItems(): NavItem[] {
 					},
 				],
 			},
-			{
-				id: "adaptive-routing",
-				title: t("nav.adaptiveRouting"),
-				url: "/workspace/adaptive-routing",
-				enterpriseOnly: true,
-				icon: Shuffle,
-				hasAccess: isAdaptiveRoutingAllowed,
-				subItems: [
-					{
-						id: "adaptive.dashboard",
-						title: t("nav.adaptiveRoutingDashboard"),
-						url: "/workspace/adaptive-routing",
-						icon: ChartColumnBig,
-						hasAccess: isAdaptiveRoutingAllowed,
-					},
-					{
-						id: "adaptive.incidents",
-						title: t("nav.incidents"),
-						url: "/workspace/adaptive-routing/incidents",
-						icon: TriangleAlert,
-						description: t("navDesc.adaptiveRoutingIncidents"),
-						hasAccess: isAdaptiveRoutingAllowed,
-					},
-					{
-						id: "adaptive.settings",
-						title: t("nav.adaptiveRoutingSettings"),
-						url: "/workspace/adaptive-routing/settings",
-						icon: Settings,
-						hasAccess: isAdaptiveRoutingAllowed,
-					},
-				],
-			},
 			...(isDbConnected
 				? [
 						{
@@ -718,13 +668,10 @@ export function useNavItems(): NavItem[] {
 			hasAuditLogsAccess,
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,
-			hasRoutingRulesAccess,
-			hasRoutersAccess,
 			hasGuardrailsProvidersAccess,
 			hasGuardrailsConfigAccess,
 			hasCircuitBreakerAccess,
 			hasClusterConfigAccess,
-			isAdaptiveRoutingAllowed,
 			hasSettingsAccess,
 			hasPromptRepositoryAccess,
 			hasSkillsRepositoryAccess,

@@ -350,6 +350,7 @@ const (
 	BifrostContextKeyStructuredOutputGrammarRetry        BifrostContextKey = "bifrost-structured-output-grammar-retry"          // string (StructuredOutputGrammarRejected set by a provider, StructuredOutputForceTool set by bifrost)
 	BifrostContextKeyUserAgent                           BifrostContextKey = "bifrost-user-agent"                               // string (set by bifrost)
 	BifrostContextKeyClientIP                            BifrostContextKey = "bifrost-client-ip"                                // string (caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer; set by bifrost - DO NOT SET THIS MANUALLY)
+	BifrostContextKeyCallerAddr                          BifrostContextKey = "bifrost-caller-addr"                              // string (caller address for dashboards: same resolution as the client IP but independent of log capture; set by bifrost)
 	BifrostContextKeyApp                                 BifrostContextKey = "app"                                              // string (canonical app key such as claude-code; set by plugins)
 	BifrostContextKeySkipBudgetAndRateLimits             BifrostContextKey = "bifrost-skip-budget-and-rate-limits"              // bool (set by bifrost for read-only requests like list models that don't consume quota)
 	BifrostContextKeySessionContinuation                 BifrostContextKey = "bifrost-session-continuation"                     // bool (a billing unit of an already-admitted session, e.g. a GPT Live window; not checked or counted as a request)
@@ -2219,15 +2220,24 @@ type BifrostCacheMetadata struct {
 // Deprecated: use BifrostCacheMetadata.
 type BifrostCacheDebug = BifrostCacheMetadata
 
-// BifrostRoutingMetadata records billable internal calls made by the routing
-// plugin during complexity classification. It is not general routing-decision
-// metadata; tier, mechanism, selected rule, provider, and model are exposed
-// through their dedicated routing fields.
+// BifrostRoutingMetadata records what the routing plugin did for a request:
+// the billable internal calls it made during complexity classification, and the
+// routing-group decision that resolved a virtual model to a real upstream.
 type BifrostRoutingMetadata struct {
 	// Calls holds each billable internal classification call. A request may run
 	// a semantic embed and, when it produces no tier, one LLM or decision-model fallback.
 	// Both calls are retained so pricing, telemetry, and logs account for each.
 	Calls []BifrostRoutingCall `json:"calls,omitempty"`
+
+	// Routing-group decision, set when the request named a routing group's virtual
+	// model. It records the model the caller asked for separately from the member
+	// that actually served it, since PreRequestHook rewrites the request's model
+	// before execution and the original name would otherwise be lost.
+	RouteGroupID   string `json:"route_group_id,omitempty"`
+	RouteGroupName string `json:"route_group_name,omitempty"`
+	RequestedModel string `json:"requested_model,omitempty"`
+	ServedProvider string `json:"served_provider,omitempty"`
+	ServedModel    string `json:"served_model,omitempty"`
 }
 
 // BifrostRoutingCall records one billable routing-classification call.

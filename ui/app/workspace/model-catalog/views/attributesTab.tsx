@@ -25,6 +25,7 @@ import {
 } from "@/lib/store";
 import { KnownProvider } from "@/lib/types/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { useNavigate } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight, Edit, Plus, Search, Trash2 } from "lucide-react";
 import { useQueryStates } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
@@ -90,9 +91,9 @@ interface AddModelSheetProps {
 }
 
 /**
- * Adds a (model, provider) entry the datasheet does not know about. Everything
- * it collects lands on the same governance_model_pricing row the catalog reads,
- * so the new model then behaves like any other catalog entry.
+ * Adds a (model, provider) entry the catalog does not know about. Everything
+ * it collects lands on the same catalog row the runtime reads, so the new model
+ * then behaves like any other catalog entry.
  */
 function AddModelSheet({ onClose, onSaved }: AddModelSheetProps) {
 	const { t } = useTranslation("models");
@@ -346,6 +347,10 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 	const [editing, setEditing] = useState<ModelDetails | null>(null);
 	const [adding, setAdding] = useState(false);
 	const [deleting, setDeleting] = useState<ModelDetails | null>(null);
+	// A routing group's virtual model is owned by that group, so editing or
+	// deleting it here is refused with a pointer to where it is managed.
+	const [routingOwned, setRoutingOwned] = useState<ModelDetails | null>(null);
+	const navigate = useNavigate();
 
 	// Only the query is debounced — the input itself stays URL-driven so it
 	// echoes keystrokes immediately.
@@ -401,6 +406,22 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 		}
 	};
 
+	const startEdit = (model: ModelDetails) => {
+		if (model.route_group_id) {
+			setRoutingOwned(model);
+			return;
+		}
+		setEditing(model);
+	};
+
+	const startDelete = (model: ModelDetails) => {
+		if (model.route_group_id) {
+			setRoutingOwned(model);
+			return;
+		}
+		setDeleting(model);
+	};
+
 	if (isLoading && !data) return <FullPageLoader />;
 
 	if (error) {
@@ -436,6 +457,25 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 								data-testid="model-catalog-delete-confirm"
 							>
 								{t("modelCatalog.deleteModel")}
+							</AlertDialogAction>
+						</AlertDialogFooter>
+					</AlertDialogContent>
+				</AlertDialog>
+			)}
+
+			{routingOwned && (
+				<AlertDialog open onOpenChange={(open) => !open && setRoutingOwned(null)}>
+					<AlertDialogContent data-testid="model-catalog-routing-owned-dialog">
+						<AlertDialogHeader>
+							<AlertDialogTitle>{t("modelCatalog.routingOwnedTitle")}</AlertDialogTitle>
+							<AlertDialogDescription>
+								{t("modelCatalog.routingOwnedDescription", { name: routingOwned.name, group: routingOwned.route_group_name })}
+							</AlertDialogDescription>
+						</AlertDialogHeader>
+						<AlertDialogFooter>
+							<AlertDialogCancel>{tc("cancel")}</AlertDialogCancel>
+							<AlertDialogAction onClick={() => void navigate({ to: "/workspace/routing-groups" })} data-testid="model-catalog-routing-owned-manage">
+								{t("modelCatalog.routingOwnedManage")}
 							</AlertDialogAction>
 						</AlertDialogFooter>
 					</AlertDialogContent>
@@ -535,12 +575,23 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 										<TableRow key={`${m.provider}|${m.name}`} data-testid={`model-catalog-row-${testKey}`}>
 											<TableCell className="py-3">
 												<div className="flex min-w-0 items-center gap-2">
-													<RenderProviderIcon provider={m.provider as KnownProvider} size="sm" className="h-4 w-4" />
-													<span className="truncate text-sm">{ProviderLabels[m.provider as ProviderName] || m.provider}</span>
+													{m.route_group_id ? (
+														<span className="text-muted-foreground truncate text-sm">{t("modelCatalog.routingGroupProvider")}</span>
+													) : (
+														<>
+															<RenderProviderIcon provider={m.provider as KnownProvider} size="sm" className="h-4 w-4" />
+															<span className="truncate text-sm">{ProviderLabels[m.provider as ProviderName] || m.provider}</span>
+														</>
+													)}
 												</div>
 											</TableCell>
-											<TableCell className="truncate py-3 font-mono text-sm" title={m.name}>
-												{m.name}
+											<TableCell className="py-3">
+												<div className="flex min-w-0 items-center gap-2">
+													<span className="truncate font-mono text-sm" title={m.name}>
+														{m.name}
+													</span>
+													{m.route_group_id && <Badge variant="secondary">{t("modelCatalog.routingGroupBadge")}</Badge>}
+												</div>
 											</TableCell>
 											<TableCell className="px-2 py-3 text-right font-mono text-sm" data-testid={`model-catalog-context-window-${testKey}`}>
 												{formatTokenCount(m.context_length)}
@@ -567,7 +618,7 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 														size="icon"
 														className="h-7 w-7"
 														disabled={!hasUpdateAccess}
-														onClick={() => setEditing(m)}
+														onClick={() => startEdit(m)}
 														aria-label={t("modelCatalog.editAttributesFor", { name: m.name })}
 														data-testid={`model-catalog-edit-${testKey}`}
 													>
@@ -578,7 +629,7 @@ export default function AttributesTab({ hasAccess }: AttributesTabProps) {
 														size="icon"
 														className="text-muted-foreground hover:text-destructive h-7 w-7"
 														disabled={!hasUpdateAccess}
-														onClick={() => setDeleting(m)}
+														onClick={() => startDelete(m)}
 														aria-label={t("modelCatalog.deleteModelFor", { name: m.name })}
 														data-testid={`model-catalog-delete-${testKey}`}
 													>

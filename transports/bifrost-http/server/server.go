@@ -37,14 +37,12 @@ import (
 	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
-	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/webhooks"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/plugins/otel"
 	"github.com/maximhq/bifrost/plugins/prompts"
 	"github.com/maximhq/bifrost/plugins/routing"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
@@ -145,21 +143,15 @@ type ServerCallbacks interface {
 	RefreshLiveModelsForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	RefreshLiveModelsForAllKeys(ctx context.Context, provider schemas.ModelProvider) error
 	// Routing related callbacks
-	ReloadRoutingRule(ctx context.Context, id string) error
-	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
-	ValidateComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
-	GetComplexitySemanticStatus(ctx context.Context) (complexity.SemanticStatusInfo, error)
-	RetryComplexitySemanticWarmup(ctx context.Context) (complexity.SemanticStatusInfo, bool, error)
-	GetComplexityLLMStatus(ctx context.Context) (complexity.LLMStatusInfo, error)
-	ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error)
-	DeleteComplexityGeneration(ctx context.Context, namespace string) error
-	ReloadModelRouter(ctx context.Context, id string) error
-	ReloadModelRouterTargets(ctx context.Context, id string) error
-	ReloadModelRouterRouting(ctx context.Context, id string) error
-	RemoveModelRouter(ctx context.Context, id string) error
-	GetModelRouterStatus(ctx context.Context, id string) (complexity.SemanticStatusInfo, complexity.LLMStatusInfo, error)
-	RetryModelRouterWarmup(ctx context.Context, id string) (complexity.SemanticStatusInfo, bool, error)
+	ReloadRoutingGroup(ctx context.Context, id string) error
+	RemoveRoutingGroup(ctx context.Context, id string) error
+	ReloadRoute(ctx context.Context, id string) error
+	RemoveRoute(ctx context.Context, id string) error
+	RoutingOverview(limit int) routing.Overview
+	RoutingMemberHealth() []routing.MemberHealth
+	RoutingChanges() <-chan struct{}
+	RoutingTestMatch(model, provider, virtualKeyID string) routing.RouteTestResult
+	RoutingModelNameTaken(modelName, excludeGroupID string) bool
 	// Prompt repository related callbacks
 	ReloadPromptCache(ctx context.Context) error
 	// Webhook related callbacks
@@ -288,10 +280,6 @@ type BifrostHTTPServer struct {
 	// must be assigned before RegisterUIRoutes, which builds the UI handler
 	// from it.
 	ShellRewriter handlers.ShellRewriter
-
-	// unsubscribeCaptureDeletes releases the log-delete subscription that
-	// drops complexity request capture's vectors with their logs.
-	unsubscribeCaptureDeletes func()
 
 	WebSocketHandler     *handlers.WebSocketHandler
 	NotificationService  *handlers.NotificationService
@@ -1306,6 +1294,118 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 	return nil
 }
 
+// getRoutingPlugin resolves the currently registered routing plugin. A plugin
+// reload swaps in a fresh instance, so callers must not cache the pointer.
+func (s *BifrostHTTPServer) getRoutingPlugin() (*routing.RoutingPlugin, error) {
+	if s.Config == nil {
+		return nil, handlers.ErrRoutingPluginUnavailable
+	}
+	plugin, err := lib.FindPluginAs[*routing.RoutingPlugin](s.Config, routing.PluginName)
+	if err != nil || plugin == nil {
+		return nil, handlers.ErrRoutingPluginUnavailable
+	}
+	return plugin, nil
+}
+
+// ReloadRoutingGroup refreshes the routing engine after a group write.
+func (s *BifrostHTTPServer) ReloadRoutingGroup(ctx context.Context, id string) error {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return err
+	}
+	if err := plugin.ReloadGroup(ctx, id); err != nil {
+		return err
+	}
+	plugin.NotifyChange()
+	return nil
+}
+
+// RemoveRoutingGroup drops a deleted group from the routing engine.
+func (s *BifrostHTTPServer) RemoveRoutingGroup(ctx context.Context, id string) error {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return err
+	}
+	if err := plugin.RemoveGroup(ctx, id); err != nil {
+		return err
+	}
+	plugin.NotifyChange()
+	return nil
+}
+
+// ReloadRoute refreshes the routing engine after a route write.
+func (s *BifrostHTTPServer) ReloadRoute(ctx context.Context, id string) error {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return err
+	}
+	if err := plugin.ReloadRoute(ctx, id); err != nil {
+		return err
+	}
+	plugin.NotifyChange()
+	return nil
+}
+
+// RemoveRoute refreshes the routing engine after a route delete.
+func (s *BifrostHTTPServer) RemoveRoute(ctx context.Context, id string) error {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return err
+	}
+	if err := plugin.RemoveRoute(ctx, id); err != nil {
+		return err
+	}
+	plugin.NotifyChange()
+	return nil
+}
+
+// RoutingOverview returns the node-local overview payload.
+func (s *BifrostHTTPServer) RoutingOverview(limit int) routing.Overview {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return routing.Overview{RuntimeMode: "in-memory-node", Groups: []routing.GroupOverview{}, Decisions: []routing.Decision{}}
+	}
+	return plugin.Overview(limit)
+}
+
+// RoutingMemberHealth returns each group member's cooldown state.
+func (s *BifrostHTTPServer) RoutingMemberHealth() []routing.MemberHealth {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return []routing.MemberHealth{}
+	}
+	return plugin.Health()
+}
+
+// RoutingChanges exposes the runtime's wake-up signal so the dashboard can be
+// pushed instead of polled. A nil channel simply disables the listener.
+func (s *BifrostHTTPServer) RoutingChanges() <-chan struct{} {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return nil
+	}
+	return plugin.Changes()
+}
+
+// RoutingTestMatch resolves a request against the live configuration without
+// consuming runtime state.
+func (s *BifrostHTTPServer) RoutingTestMatch(model, provider, virtualKeyID string) routing.RouteTestResult {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return routing.RouteTestResult{Reason: "routing plugin is not loaded"}
+	}
+	return plugin.TestMatch(model, provider, virtualKeyID)
+}
+
+// RoutingModelNameTaken reports whether another group already uses the model name.
+func (s *BifrostHTTPServer) RoutingModelNameTaken(modelName, excludeGroupID string) bool {
+	plugin, err := s.getRoutingPlugin()
+	if err != nil {
+		return false
+	}
+	return plugin.ModelNameTaken(modelName, excludeGroupID)
+}
+
 // OnKeyAdded refreshes the keyconfig snapshot and fetches list-models for the
 // new key only — 2 calls instead of ReloadProvider's 2×N. Called by the key
 // handler after a successful AddProviderKey write.
@@ -1423,119 +1523,25 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 	return governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
 }
 
-// getRoutingPlugin safely retrieves the routing plugin, or an error.
-//
-// The lookup must name *RoutingPlugin: Init registers a pointer, and FindPluginAs
-// type-asserts against its type parameter, which the compiler cannot check when that
-// parameter is generic. Asserting against the value type builds fine and fails at runtime.
-// Every lookup failure — the plugin missing, or registered under a different type — is a
-// server-side misconfiguration, so all of them are wrapped in ErrRoutingPluginUnavailable
-// and answered as such by the handlers, rather than as a rejection of the caller's payload.
-func (s *BifrostHTTPServer) getRoutingPlugin() (*routing.RoutingPlugin, error) {
-	plugin, err := lib.FindPluginAs[*routing.RoutingPlugin](s.Config, routing.PluginName)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", handlers.ErrRoutingPluginUnavailable, err)
-	}
-	return plugin, nil
-}
 
-// ValidateComplexityAnalyzerConfig checks runtime-only semantic dependencies
-// before a handler persists a complexity configuration.
-func (s *BifrostHTTPServer) ValidateComplexityAnalyzerConfig(_ context.Context, config *complexity.AnalyzerConfig) error {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ValidateComplexityAnalyzerConfig(config)
-}
 
-// GetComplexitySemanticStatus returns the current semantic classifier readiness
-// from the routing plugin.
-func (s *BifrostHTTPServer) GetComplexitySemanticStatus(_ context.Context) (complexity.SemanticStatusInfo, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return complexity.SemanticStatusInfo{}, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ComplexitySemanticStatus(), nil
-}
 
-// RetryComplexitySemanticWarmup restarts a failed semantic warmup using its
-// saved configuration and reports whether the classifier accepted the retry.
-func (s *BifrostHTTPServer) RetryComplexitySemanticWarmup(_ context.Context) (complexity.SemanticStatusInfo, bool, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return complexity.SemanticStatusInfo{}, false, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	status, retried := routingPlugin.RetryComplexitySemanticWarmup()
-	return status, retried, nil
-}
 
-// ListComplexityGenerations reports the exemplar generations held in the
-// configured vector store.
-func (s *BifrostHTTPServer) ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return nil, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ListComplexityGenerations(ctx)
-}
 
-// DeleteComplexityGeneration removes one retired exemplar generation.
-func (s *BifrostHTTPServer) DeleteComplexityGeneration(ctx context.Context, namespace string) error {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.DeleteComplexityGeneration(ctx, namespace)
-}
 
-// GetComplexityLLMStatus returns the llm fallback classifier's readiness from
-// the routing plugin.
-func (s *BifrostHTTPServer) GetComplexityLLMStatus(_ context.Context) (complexity.LLMStatusInfo, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return complexity.LLMStatusInfo{}, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ComplexityLLMStatus(), nil
-}
 
-// ReloadComplexityAnalyzerConfig reloads the complexity analyzer config into the routing plugin.
-func (s *BifrostHTTPServer) ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ReloadComplexityAnalyzerConfig(config)
-}
 
-// ReloadRoutingRule reloads a routing rule from the database into the routing plugin's rule cache
-func (s *BifrostHTTPServer) ReloadRoutingRule(ctx context.Context, id string) error {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return fmt.Errorf("routing plugin not found: %w", err)
-	}
-	rule, err := s.Config.ConfigStore.GetRoutingRule(ctx, id)
-	if err != nil {
-		return fmt.Errorf("failed to get routing rule from config store: %w", err)
-	}
-	// Update the rule in the rule cache
-	if err := routingPlugin.GetRuleStore().UpsertRule(ctx, rule); err != nil {
-		return fmt.Errorf("failed to update routing rule in rule store: %w", err)
-	}
-	return nil
-}
 
-// RemoveRoutingRule removes a routing rule from the routing plugin's rule cache
-func (s *BifrostHTTPServer) RemoveRoutingRule(ctx context.Context, id string) error {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return fmt.Errorf("routing plugin not found: %w", err)
-	}
-	if err := routingPlugin.GetRuleStore().DeleteRule(ctx, id); err != nil {
-		return fmt.Errorf("failed to delete routing rule from rule store: %w", err)
-	}
-	return nil
-}
+
+
+
+
+
+
+
+
+
+
 
 // ReloadWebhookEndpoint refreshes a single webhook endpoint in the in-memory
 // store from the database after a mutation. A clustered deployment overrides
@@ -2671,29 +2677,6 @@ func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path 
 	if semanticCachePlugin, ok := plugin.(*semanticcache.Plugin); ok {
 		semanticCachePlugin.SetEmbeddingRequestExecutor(s.Client.EmbeddingRequest)
 	}
-	// Both at once: applied separately, the classifier spends the gap between
-	// them configured for a store it has not been given, and warms a throwaway
-	// generation into the embedded one.
-	if routingComplexityPlugin, ok := plugin.(routing.ComplexityWarmupDependencySetter); ok {
-		routingComplexityPlugin.SetComplexityWarmupDependencies(s.Config.VectorStore, s.Client.EmbeddingRequest)
-	}
-	if routingWarmupObserverPlugin, ok := plugin.(routing.WarmupEmbedUsageObserverSetter); ok {
-		routingWarmupObserverPlugin.SetWarmupEmbedUsageObserver(s.ObserveWarmupRoutingEmbedding)
-	}
-	if routingChatPlugin, ok := plugin.(interface {
-		SetChatRequestExecutor(routing.ChatRequestExecutor)
-	}); ok {
-		routingChatPlugin.SetChatRequestExecutor(s.Client.ChatCompletionRequest)
-	}
-	if routingResponsesPlugin, ok := plugin.(routing.ResponsesExecutorSetter); ok {
-		routingResponsesPlugin.SetResponsesRequestExecutor(s.Client.ResponsesRequest)
-	}
-	if routingDecisionPlugin, ok := plugin.(routing.DecisionExecutorSetter); ok {
-		routingDecisionPlugin.SetDecisionRequestExecutor(s.Client.DecisionRequest)
-	}
-	if routingPlugin, ok := plugin.(*routing.RoutingPlugin); ok {
-		s.wireRoutingSuggestions(routingPlugin)
-	}
 	if err := s.SyncLoadedPlugin(ctx, name, plugin, placement, order); err != nil {
 		return err
 	}
@@ -2729,66 +2712,13 @@ func (s *BifrostHTTPServer) applyRoutingLogRetention(plugin any) {
 // once the routing plugin is gone.
 const captureDropTimeout = 30 * time.Second
 
-// subscribeCaptureDeletes makes deleted logs take their complexity captured
-// vectors with them, as Warp's do. The previous subscription is released
-// first, like Warp's, so a second registration cannot leak the first.
-func (s *BifrostHTTPServer) subscribeCaptureDeletes(loggerPlugin *logging.LoggerPlugin) {
-	if s.unsubscribeCaptureDeletes != nil {
-		s.unsubscribeCaptureDeletes()
-		s.unsubscribeCaptureDeletes = nil
-	}
-	if loggerPlugin != nil {
-		s.unsubscribeCaptureDeletes = loggerPlugin.SubscribeLogDeleteCallback(s.forgetCapturedLogs)
-	}
-}
 
-// forgetCapturedLogs is the log-delete subscription for complexity request
-// capture: a deleted log takes its captured vector with it. The routing plugin
-// is looked up per delete rather than held, because a reload replaces the
-// instance and the subscription must follow it. With no routing plugin there
-// is nothing to forget: its captures were dropped when it went (see
-// dropCapturedRequests).
-func (s *BifrostHTTPServer) forgetCapturedLogs(ctx context.Context, ids []string) {
-	if routingPlugin, err := s.getRoutingPlugin(); err == nil {
-		routingPlugin.ForgetComplexityCapturedRequests(ctx, ids)
-	}
-}
 
-// dropCapturedRequests deletes every complexity capture namespace in the
-// configured vector store. Captured vectors exist only to feed the routing
-// plugin's phrase suggestions, and only that plugin forgets them with their
-// logs and ages them out, so once it is removed or disabled they would be
-// kept with no owner. Dropping them is the cleanup; a routing plugin added
-// back later starts capturing afresh. A drop that fails is logged and retried
-// at the next start without a routing plugin.
-func (s *BifrostHTTPServer) dropCapturedRequests(ctx context.Context) {
-	if s.Config == nil || s.Config.VectorStore == nil {
-		return
-	}
-	store := s.Config.VectorStore
-	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), captureDropTimeout)
-	defer cancel()
-	namespaces, err := store.ListNamespaces(dropCtx, complexity.CaptureNamespacePrefix+"_")
-	if err != nil {
-		logger.Warn("failed to list complexity capture namespaces to drop after the routing plugin went: %v", err)
-		return
-	}
-	for _, ns := range namespaces {
-		if err := store.DeleteNamespace(dropCtx, ns); err != nil && !errors.Is(err, vectorstore.ErrNotFound) {
-			logger.Warn("failed to drop complexity capture namespace %s after the routing plugin went: %v", ns, err)
-		}
-	}
-}
 
-// dropCapturesOfDisabledRouting runs at startup when no routing plugin
-// loaded. Only a plugin disabled by config (governance off) gives up its
-// captures from an earlier run; one that failed to start keeps them for its
-// next start.
-func (s *BifrostHTTPServer) dropCapturesOfDisabledRouting(ctx context.Context) {
-	if status, ok := s.Config.GetPluginStatusByName(routing.PluginName); ok && status.Status == schemas.PluginStatusDisabled {
-		s.dropCapturedRequests(ctx)
-	}
-}
+
+
+
+
 
 // RemovePlugin removes a plugin from the server.
 // The plugin is removed from both LLM and MCP arrays independently if it exists in them.
@@ -2815,13 +2745,6 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 	// 2. Update Bifrost client
 	if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
 		logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
-	}
-
-	// 2a. Routing's captured request vectors have no owner without it. After
-	// the client removal, whose Cleanup has drained the capture writer, so no
-	// queued write recreates a namespace once it is dropped.
-	if name == routing.PluginName {
-		s.dropCapturedRequests(ctx)
 	}
 
 	// 3. Reload observability plugins if necessary
@@ -2986,6 +2909,13 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	realtimeClientSecretsHandler := handlers.NewRealtimeClientSecretsHandler(s.Client, s.Config)
 
 	inferenceHandler := handlers.NewInferenceHandler(s, s.Client, s.Config)
+	inferenceHandler.SetRoutingModelLister(func() []schemas.Model {
+		plugin, err := s.getRoutingPlugin()
+		if err != nil {
+			return nil
+		}
+		return plugin.GroupModels()
+	})
 	s.IntegrationHandler = handlers.NewIntegrationHandler(s.Client, s.Config, s, wsResponsesHandler, wsRealtimeHandler, webrtcRealtimeHandler, realtimeClientSecretsHandler)
 	mcpInferenceHandler := handlers.NewMCPInferenceHandler(s.Client, s.Config)
 	// Serve by-ID virtual key lookups on the /mcp JWT auth path from the
@@ -3172,7 +3102,6 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		s.RSSFeedsHandler = handlers.NewRSSFeedsHandler(s.Config.ConfigStore, nil)
 		s.RSSFeedsHandler.Start(s.Ctx)
 	}
-	s.subscribeCaptureDeletes(loggerPlugin)
 	// Start WebSocket heartbeat
 	s.WebSocketHandler.StartHeartbeat()
 	// Adding telemetry middleware
@@ -3402,18 +3331,7 @@ func (s *BifrostHTTPServer) GetAllRedactedVirtualKeys(ctx context.Context, ids [
 	return virtualKeys
 }
 
-// GetAllRedactedRoutingRules gets all redacted routing rules from the config store
-func (s *BifrostHTTPServer) GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule {
-	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil
-	}
-	routingRules, err := s.Config.ConfigStore.GetRedactedRoutingRules(ctx, ids)
-	if err != nil {
-		logger.Error("failed to get all redacted routing rules: %v", err)
-		return nil
-	}
-	return routingRules
-}
+
 
 // prometheusHTTPMiddleware records Prometheus HTTP metrics. The plugin is resolved per
 // request rather than captured once, for the same reason as the otel middleware: a config
@@ -3876,32 +3794,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	if err == nil && semanticCachePlugin != nil {
 		semanticCachePlugin.SetEmbeddingRequestExecutor(s.Client.EmbeddingRequest)
 	}
-	// Wire the routing plugin's semantic-classification embedding path. The
-	// executor cannot be passed at Init: the plugin is built while the bifrost
-	// client is still being assembled.
-	if routingPlugin, err := s.getRoutingPlugin(); err == nil {
-		// Store and executor together: warmup depends on both, and applying them
-		// one at a time warms a throwaway generation into the embedded store
-		// before the second call redirects it.
-		routingPlugin.SetComplexityWarmupDependencies(s.Config.VectorStore, s.Client.EmbeddingRequest)
-		routingPlugin.SetWarmupEmbedUsageObserver(s.ObserveWarmupRoutingEmbedding)
-		routingPlugin.SetChatRequestExecutor(s.Client.ChatCompletionRequest)
-		routingPlugin.SetResponsesRequestExecutor(s.Client.ResponsesRequest)
-		routingPlugin.SetDecisionRequestExecutor(s.Client.DecisionRequest)
-	} else {
-		go s.dropCapturesOfDisabledRouting(s.Ctx) // off the boot path
-	}
-
 	// Initialize Sidekiq runner for background jobs
 	if s.Config != nil && s.Config.ConfigStore != nil {
 		s.SidekiqRunner = sidekiq.New(s.Config.ConfigStore, logger, 4, "")
-		s.registerComplexitySuggestionsJob(s.SidekiqRunner)
 	}
-	// After the runner exists, so phrase suggestion runs are queued on it.
-	if routingPlugin, err := s.getRoutingPlugin(); err == nil {
-		s.wireRoutingSuggestions(routingPlugin)
-	}
-
 	// Initialize the Agent Gateway once before either management or protocol
 	// routes are registered.
 	s.InitializeRelays(s.Ctx, nil, nil)

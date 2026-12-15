@@ -29,15 +29,8 @@ export const LOGS_CSV_HEADERS = [
 	"Session ID",
 	"Service Tier",
 	"Virtual Key",
-	"Routing Rule",
-	"Team",
-	"Customer",
-	"User",
-	"Business Unit",
-	"Project",
 	"Stop Reason",
 	"Client IP",
-	"User Email",
 ];
 
 /**
@@ -136,24 +129,6 @@ export function logEntryToCSVRow(log: LogEntry): unknown[] {
 	const cost = getLogCost(log);
 
 	const virtualKey = log.virtual_key_name || log.virtual_key?.name || log.virtual_key_id || "";
-	const routingRule = log.routing_rule_name || log.routing_rule?.name || log.routing_rule_id || "";
-	const team =
-		log.team_name ||
-		(log.team_names && log.team_names.length > 0
-			? log.team_names.join("; ")
-			: log.team_id || (log.team_ids ? log.team_ids.join("; ") : ""));
-	const customer =
-		log.customer_name ||
-		(log.customer_names && log.customer_names.length > 0
-			? log.customer_names.join("; ")
-			: log.customer_id || (log.customer_ids ? log.customer_ids.join("; ") : ""));
-	const user = log.user_name || log.user_id || "";
-	const businessUnit =
-		log.business_unit_name ||
-		(log.business_unit_names && log.business_unit_names.length > 0
-			? log.business_unit_names.join("; ")
-			: log.business_unit_id || (log.business_unit_ids ? log.business_unit_ids.join("; ") : ""));
-	const project = log.project_name || log.project_id || "";
 
 	return [
 		log.timestamp || "",
@@ -174,15 +149,8 @@ export function logEntryToCSVRow(log: LogEntry): unknown[] {
 		log.session_id || "",
 		log.service_tier || "",
 		virtualKey,
-		routingRule,
-		team,
-		customer,
-		user,
-		businessUnit,
-		project,
 		log.stop_reason || "",
 		log.client_ip || "",
-		log.user_email || "",
 	];
 }
 
@@ -220,9 +188,6 @@ export function formatActiveFiltersSummary(filters: LogFilters): string[] {
 	if (filters.session_id) summary.push(t("logs.export.summary.session", { value: filters.session_id }));
 	if (filters.virtual_key_ids && filters.virtual_key_ids.length > 0)
 		summary.push(t("logs.export.summary.virtualKeys", { total: filters.virtual_key_ids.length }));
-	if (filters.team_ids && filters.team_ids.length > 0) summary.push(t("logs.export.summary.teams", { total: filters.team_ids.length }));
-	if (filters.customer_ids && filters.customer_ids.length > 0)
-		summary.push(t("logs.export.summary.customers", { total: filters.customer_ids.length }));
 	if (filters.period) summary.push(t("logs.export.summary.period", { value: filters.period }));
 	return summary;
 }

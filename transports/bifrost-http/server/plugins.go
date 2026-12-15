@@ -153,24 +153,13 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		return governancePlugin, nil
 
 	case routing.PluginName:
-		routingConfig, err := MarshalPluginConfig[routing.Config](pluginConfig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal routing plugin config: %w", err)
-		}
-		if routingConfig == nil {
-			routingConfig = &routing.Config{}
-		}
-		// Session complexity state uses the same process-wide store as core
-		// session routing. The field is runtime-only and is never persisted in
-		// plugin configuration.
-		routingConfig.KVStore = bifrostConfig.KVStore
-		// Routing rules read the virtual key and its live budget/rate-limit usage, so the
+		// The routing engine filters candidates by the request's grants, so the
 		// governance plugin must already be registered when this runs.
 		governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](bifrostConfig, governancePluginNameFromContext(ctx))
 		if err != nil {
 			return nil, fmt.Errorf("routing plugin requires the governance plugin: %w", err)
 		}
-		return routing.Init(ctx, routingConfig, logger, bifrostConfig.ConfigStore, governancePlugin)
+		return routing.Init(ctx, &routing.Config{}, logger, bifrostConfig.ConfigStore, governancePlugin)
 
 	case maxim.PluginName:
 		maximConfig, err := MarshalPluginConfig[maxim.Config](pluginConfig)
@@ -303,14 +292,10 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	}
 	s.Config.SetPluginOrderInfo(governance.PluginName, builtinPlacement, schemas.Ptr(4))
 
-	// 5. Routing rules. Runs after governance so rules evaluate against a fully stamped
-	// context, and drives the rest of the routing pipeline itself: it publishes the virtual
-	// key's provider allowlist and load balances its providers once a rule has decided.
+	// 5. Routing groups and routes. Runs after governance so candidate members can be
+	// filtered by the access governance resolved for the request.
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
-		config := &routing.Config{
-			ChainMaxDepth: &s.Config.ClientConfig.RoutingChainMaxDepth,
-		}
-		s.registerPluginWithStatus(ctx, routing.PluginName, nil, config, false)
+		s.registerPluginWithStatus(ctx, routing.PluginName, nil, &routing.Config{}, false)
 	} else {
 		s.markPluginDisabled(routing.PluginName)
 	}

@@ -36,14 +36,7 @@ describe("logsExport", () => {
 		session_id: "sess-abc",
 		service_tier: "priority",
 		virtual_key_name: "prod-key",
-		routing_rule_name: "rule-primary",
-		team_name: "Engineering",
-		customer_name: "Acme Corp",
-		user_name: "Ada Lovelace",
-		business_unit_name: "Platform",
-		project_name: "Search V2",
 		client_ip: "10.0.0.5",
-		user_email: "ada@example.com",
 		error_details: undefined,
 		number_of_retries: 0,
 		fallback_index: 0,
@@ -53,22 +46,20 @@ describe("logsExport", () => {
 		responses_input_history: [],
 	};
 
-	it("exports 27 predefined headers", () => {
-		expect(LOGS_CSV_HEADERS).toHaveLength(27);
+	it("exports 20 predefined headers", () => {
+		expect(LOGS_CSV_HEADERS).toHaveLength(20);
 		expect(LOGS_CSV_HEADERS[0]).toBe("Time");
 		expect(LOGS_CSV_HEADERS[1]).toBe("Request ID");
 		expect(LOGS_CSV_HEADERS[14]).toBe("Cost ($)");
-		expect(LOGS_CSV_HEADERS[24]).toBe("Stop Reason");
-		expect(LOGS_CSV_HEADERS[25]).toBe("Client IP");
+		expect(LOGS_CSV_HEADERS[18]).toBe("Stop Reason");
+		expect(LOGS_CSV_HEADERS[19]).toBe("Client IP");
 		expect(LOGS_CSV_HEADERS).not.toContain("Forwarded For");
-		expect(LOGS_CSV_HEADERS[26]).toBe("User Email");
 	});
 
 	it("converts a complete LogEntry to CSV row cells", () => {
 		const row = logEntryToCSVRow(mockLog);
-		expect(row).toHaveLength(27);
-		expect(row[26]).toBe("ada@example.com");
-		expect(row[25]).toBe("10.0.0.5");
+		expect(row).toHaveLength(20);
+		expect(row[19]).toBe("10.0.0.5");
 		expect(row[0]).toBe("2026-10-15T12:00:00Z");
 		expect(row[1]).toBe("req-123");
 		expect(row[2]).toBe("success");
@@ -86,13 +77,7 @@ describe("logsExport", () => {
 		expect(row[15]).toBe("sess-abc");
 		expect(row[16]).toBe("priority");
 		expect(row[17]).toBe("prod-key");
-		expect(row[18]).toBe("rule-primary");
-		expect(row[19]).toBe("Engineering");
-		expect(row[20]).toBe("Acme Corp");
-		expect(row[21]).toBe("Ada Lovelace");
-		expect(row[22]).toBe("Platform");
-		expect(row[23]).toBe("Search V2");
-		expect(row[24]).toBe("stop");
+		expect(row[18]).toBe("stop");
 	});
 
 	it("handles missing optional values predictably", () => {
@@ -112,9 +97,8 @@ describe("logsExport", () => {
 		};
 
 		const row = logEntryToCSVRow(minimalLog);
-		expect(row).toHaveLength(27);
-		expect(row[26]).toBe(""); // user email
-		expect(row[25]).toBe(""); // client ip
+		expect(row).toHaveLength(20);
+		expect(row[19]).toBe(""); // client ip
 		expect(row[2]).toBe("error");
 		expect(row[8]).toBe(""); // latency
 		expect(row[9]).toBe(""); // upstream latency
@@ -125,7 +109,7 @@ describe("logsExport", () => {
 		expect(row[14]).toBe(""); // cost
 		expect(row[15]).toBe(""); // session
 		expect(row[17]).toBe(""); // virtual key
-		expect(row[24]).toBe(""); // stop reason
+		expect(row[18]).toBe(""); // stop reason
 	});
 
 	it("normalizes export filters by converting period into fixed start_time and end_time", () => {
@@ -151,19 +135,6 @@ describe("logsExport", () => {
 		};
 		const normalized = normalizeExportFilters(fixedFilters);
 		expect(normalized).toEqual(fixedFilters);
-	});
-
-	it("resolves multi-value attribution slices with semicolon separator", () => {
-		const sliceLog: LogEntry = {
-			...mockLog,
-			team_name: undefined,
-			team_names: ["Team A", "Team B"],
-			customer_name: undefined,
-			customer_names: ["Cust 1", "Cust 2"],
-		};
-		const row = logEntryToCSVRow(sliceLog);
-		expect(row[19]).toBe("Team A; Team B");
-		expect(row[20]).toBe("Cust 1; Cust 2");
 	});
 
 	it("extracts application display name from app or user-agent", () => {

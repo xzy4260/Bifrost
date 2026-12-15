@@ -1,736 +1,925 @@
-// Package routing provides the routing rule engine as a Bifrost plugin. It owns the rule
-// set, the compiled CEL programs behind each rule, and the request-complexity analyzer that
-// backs the complexity_tier variable.
+// Package routing implements the routing / routing-group engine.
 //
-// The plugin runs in PreRequestHook, after governance has resolved the request's virtual key
-// and stamped its scope on the context, and it drives the rest of the routing pipeline from
-// there: rules decide provider, model, fallback chain and key pin, and only then does the
-// virtual key's provider allowlist get published and its providers load balanced. Requests
-// with no rules configured pay a single map check before that materialization.
+// A routing group is a named pool of (provider, model) members addressed by its
+// own virtual model name. A route maps an inbound model to a group. The plugin
+// decides in PreRequestHook, records per-attempt outcomes in PostLLMHook and
+// keeps node-local session affinity, cooldowns and cursors in Runtime.
 package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
-	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/vectorstore"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
-	"github.com/maximhq/bifrost/plugins/routing/rules"
 )
 
-// PluginName is the name of the routing plugin
+// PluginName is the name of the routing plugin.
 const PluginName = "routing"
 
-// Governance is what routing needs from the governance plugin. The two reads feed rule
-// evaluation; the two writes materialize the virtual key's provider choice for the model the
-// rules settled on, and run from the routing hook so they see post-rule values.
-//
-// It is satisfied by the registered governance plugin rather than by its store, so a
-// deployment that swaps in its own governance implementation supplies its own load balancing
-// through this same call.
+const (
+	configStrategyOrdered    = configstoreTables.RoutingStrategyOrdered
+	configStrategyRoundRobin = configstoreTables.RoutingStrategyRoundRobin
+	configStrategyRandom     = configstoreTables.RoutingStrategyRandom
+	configStrategyWeighted   = configstoreTables.RoutingStrategyWeighted
+
+	defaultStickyHeader = "x-bifrost-session-id"
+
+	maxTotalAttempts = 6
+	maxGroupAttempts = 4
+)
+
+// Minimum/maximum sticky TTL accepted by the API and the engine.
+const (
+	MinStickyTTLSeconds = 60
+	MaxStickyTTLSeconds = 86400
+)
+
+var sessionHeaderAliases = []string{"x-session-id", "session-id", "x-conversation-id", "conversation-id"}
+
+// Config is the plugin configuration. The plugin has no user-tunable options
+// today; the type exists so persisted plugin config round-trips.
+type Config struct{}
+
+// Governance is what the routing plugin needs from the governance plugin:
+// resolving the request's access so candidates can be filtered by the virtual
+// key's provider/model grants. Authorization itself stays with governance and
+// runs again for every attempt.
 type Governance interface {
-	rules.GovernanceStore
-	// ResolveAccess answers what the request may reach, and is what routing reads a request's
-	// governance scope from: the identifiers it needs are stamped when the access is resolved.
 	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
-	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
-	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
 }
 
-const noSemanticClassifierLog = "Complexity analysis skipped: no embedding model is configured for the complexity router; continuing with existing routing path"
-
-// Config is the configuration for the routing plugin
-type Config struct {
-	// ChainMaxDepth caps how many times a chain_rule may re-enter evaluation.
-	// Pointer to live config value; changes are reflected immediately without restart.
-	ChainMaxDepth *int `json:"routing_chain_max_depth"`
-	// ComplexityAnalyzerConfig overrides the analyzer defaults. When nil, the persisted
-	// config is used, falling back to the built-in defaults.
-	ComplexityAnalyzerConfig *complexity.AnalyzerConfig `json:"complexity_analyzer_config,omitempty"`
-	// KVStore is the runtime-only shared store used for complexity
-	// session state. It is injected by the host and is never serialized.
-	KVStore schemas.KVStore `json:"-"`
-}
-
-// chainMaxDepthOrDefault resolves the configured chain depth, falling back to the default.
-// The pointer is kept live so a config edit takes effect without a restart.
-func (c *Config) chainMaxDepthOrDefault() *int {
-	if c != nil && c.ChainMaxDepth != nil {
-		return c.ChainMaxDepth
-	}
-	defaultDepth := rules.DefaultChainMaxDepth
-	return &defaultDepth
-}
-
-// RoutingPlugin evaluates routing rules for every request.
+// RoutingPlugin owns the routing configuration snapshot and per-node runtime.
 type RoutingPlugin struct {
-	rules              rules.Store
-	engine             *rules.Engine
-	complexityAnalyzer atomic.Pointer[complexity.ComplexityAnalyzer]
-	complexityConfig   atomic.Pointer[complexity.AnalyzerConfig]
-	semanticClassifier *complexity.SemanticClassifier
-	llmClassifier      *complexity.LLMClassifier
-	sessionStore       *complexitySessionStore
-	turnTierStore      *complexityTurnTierStore
-	sessionEnabled     atomic.Bool
-	// capture samples classified requests' vectors for phrase suggestions;
-	// see complexitycapture.go.
-	capture *complexityCapture
-	// suggestions runs phrase suggestions on their schedule; see
-	// complexitysuggestions.go.
-	suggestions *complexitySuggestions
+	store      configstore.ConfigStore
+	logger     schemas.Logger
+	governance Governance
 
-	routers         atomic.Pointer[map[string]*modelRouterRuntime] // model routers by id, replaced whole under routersMu; see modelrouters.go
-	routersMu       sync.Mutex
-	routerMatcher   *rules.ModelRouterMatcher // enabled routers' routing; picks the one that takes a request
-	runtimeCtx      context.Context           // with warmCoordinator and dimensionStore: what routers built later reuse
-	warmCoordinator complexity.WarmCoordinator
-	dimensionStore  complexity.EmbeddingDimensionStore
+	snapshot atomic.Pointer[Snapshot]
+	runtime  *Runtime
 
-	// governance supplies the virtual key, its live budget/rate-limit usage, and the provider
-	// materialization that runs once rules have decided. Required: rules address budgets and
-	// rate limits, and the scope chain is built from the virtual key hierarchy.
-	governance  Governance
-	configStore configstore.ConfigStore
-	logger      schemas.Logger
-	cleanupOnce sync.Once
-	// generationsCancel stops the background registration and sweep that
-	// reclaims exemplar generations no node is using; generationsWg lets
-	// Cleanup wait for that loop to actually exit.
-	generationsCancel context.CancelFunc
-	generationsWg     sync.WaitGroup
-	// generations answers what other nodes have claimed, so a manual deletion
-	// can refuse a generation still in use elsewhere.
-	generations *complexityGenerationRegistry
-
-	// Wired by the HTTP server after the bifrost client exists; see
-	// SetEmbeddingRequestExecutor / SetWarmupEmbedUsageObserver /
-	// SetComplexityVectorStore in embedding.go.
-	embeddingRequestExecutor atomic.Pointer[EmbeddingRequestExecutor]
-	warmupEmbedUsageObserver atomic.Pointer[WarmupEmbedUsageObserver]
-	complexityVectorStore    atomic.Pointer[vectorstore.VectorStore]
-
-	// chatRequestExecutor is wired by the HTTP server after the bifrost client
-	// exists (post-Init) via SetChatRequestExecutor, exactly like
-	// embeddingRequestExecutor; the llm complexity classifier reads it on the
-	// request hot path.
-	chatRequestExecutor atomic.Pointer[ChatRequestExecutor]
-	// responsesRequestExecutor is the Responses-API counterpart, wired the same
-	// way via SetResponsesRequestExecutor. The llm classifier reads it only when
-	// a chat completion is rejected because the judge model requires
-	// /v1/responses; it stays nil until wired, in which case no fallback runs.
-	responsesRequestExecutor atomic.Pointer[ResponsesRequestExecutor]
-	decisionRequestExecutor  atomic.Pointer[DecisionRequestExecutor]
+	reloadMu sync.Mutex
 }
 
-// Init initializes and returns a routing plugin instance.
-//
-// The rule cache is built internally, loaded from configStore.
-//
-// Parameters:
-//   - ctx: base context, used for the initial rule load.
-//   - config: plugin flags; may be nil, in which case defaults apply.
-//   - logger: logger used by the engine and the rule store.
-//   - configStore: configuration store rules are read from; may be nil.
-//   - governancePlugin: virtual key state and provider materialization; must not be nil.
-func Init(
-	ctx context.Context,
-	config *Config,
-	logger schemas.Logger,
-	configStore configstore.ConfigStore,
-	governancePlugin Governance,
-) (*RoutingPlugin, error) {
-	ruleStore, err := rules.NewLocalStore(ctx, logger, configStore)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize routing rule store: %w", err)
-	}
-	return InitFromStore(ctx, config, logger, configStore, ruleStore, governancePlugin)
-}
-
-// InitFromStore initializes and returns a routing plugin instance with a custom rule store.
-//
-// Use this to supply a rule store implementation other than LocalRuleStore, for example one
-// backed by a shared cache. Parameters are the same as Init, plus the rule store itself,
-// which must not be nil.
-func InitFromStore(
-	ctx context.Context,
-	config *Config,
-	logger schemas.Logger,
-	configStore configstore.ConfigStore,
-	ruleStore rules.Store,
-	governancePlugin Governance,
-) (*RoutingPlugin, error) {
-	if logger == nil {
-		return nil, fmt.Errorf("logger cannot be nil")
-	}
-	if ruleStore == nil {
-		return nil, fmt.Errorf("rule store cannot be nil")
-	}
-
-	chainMaxDepth := config.chainMaxDepthOrDefault()
-
-	engine, err := rules.NewEngine(ruleStore, governancePlugin, logger, chainMaxDepth)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
-	}
-
+// Init builds the routing plugin and loads the current configuration.
+func Init(ctx context.Context, config *Config, logger schemas.Logger, store configstore.ConfigStore, governance Governance) (*RoutingPlugin, error) {
 	plugin := &RoutingPlugin{
-		rules:              ruleStore,
-		engine:             engine,
-		governance:         governancePlugin,
-		configStore:        configStore,
-		logger:             logger,
-		semanticClassifier: complexity.NewSemanticClassifier(ctx, logger),
-		llmClassifier:      complexity.NewLLMClassifier(logger),
-		runtimeCtx:         ctx,
+		store:      store,
+		logger:     logger,
+		governance: governance,
+		runtime:    newRuntime(),
 	}
-	if config != nil && config.KVStore != nil {
-		plugin.sessionStore = newComplexitySessionStore(config.KVStore, complexitySessionInactivityTTL)
-		plugin.turnTierStore = &complexityTurnTierStore{store: config.KVStore}
-		// Peers sharing a vector store otherwise embed the same phrases against
-		// the same namespace at the same time, because a configuration change
-		// reaches every node at once and the marker that would let a late node
-		// skip the work is written last. Absent a KVStore this stays nil and each
-		// node warms independently, exactly as before.
-		if coordinator := newKVComplexityWarmCoordinator(config.KVStore, newRoutingNodeID()); coordinator != nil {
-			plugin.semanticClassifier.SetWarmCoordinator(coordinator)
-			plugin.warmCoordinator = coordinator
+	plugin.snapshot.Store(newSnapshot(nil, nil))
+	if store != nil {
+		if err := plugin.Reload(ctx); err != nil {
+			return nil, err
 		}
 	}
-	// Remembering the measured embedding width is what lets a restart adopt an
-	// already-complete generation without calling the provider at all. It is
-	// persisted rather than held in the KVStore because it has to survive every
-	// node restarting at once, which is exactly when nothing is left in memory
-	// to ask.
-	if dimensions := newPersistentEmbeddingDimensionStore(ctx, configStore, logger); dimensions != nil {
-		plugin.semanticClassifier.SetEmbeddingDimensionStore(dimensions)
-		plugin.dimensionStore = dimensions
-	}
-	// Retired generations are reclaimed in the background. A node-local store
-	// drops its own immediately, but on a shared one a peer may still be serving
-	// a generation this node has retired, so nodes register what they use and
-	// only unclaimed namespaces are collected.
-	if registry := newComplexityGenerationRegistry(configStore, logger, newRoutingNodeID(), plugin); registry != nil {
-		registryCtx, cancel := context.WithCancel(ctx)
-		plugin.generationsCancel = cancel
-		plugin.generations = registry
-		// The classifier announces the namespace it is building through this,
-		// so a peer's sweep can see a generation under construction rather than
-		// only one already in service.
-		plugin.semanticClassifier.SetGenerationClaimer(registry)
-		plugin.generationsWg.Add(1)
-		go func() {
-			defer plugin.generationsWg.Done()
-			registry.Run(registryCtx)
-		}()
-	}
-
-	// Before the first config is stored, so the suggestions block it carries
-	// turns capture on.
-	plugin.startComplexityCapture(ctx, captureUpkeepInterval, captureUpkeepFirstDelay)
-	plugin.startComplexitySuggestions(ctx, suggestionScheduleTick)
-
-	var analyzerOverride *complexity.AnalyzerConfig
-	if config != nil {
-		analyzerOverride = config.ComplexityAnalyzerConfig
-	}
-	if err := plugin.storeComplexityAnalyzerConfig(resolveAnalyzerConfigFromStoreOrArg(ctx, logger, configStore, analyzerOverride)); err != nil {
-		_ = plugin.Cleanup()
-		return nil, err
-	}
-	routerMatcher, err := rules.NewModelRouterMatcher()
-	if err != nil {
-		_ = plugin.Cleanup()
-		return nil, fmt.Errorf("failed to initialize model router matching: %w", err)
-	}
-	plugin.routerMatcher = routerMatcher
-	plugin.loadModelRouters(ctx, configStore)
 	return plugin, nil
 }
 
-// GetName implements schemas.BasePlugin.
-func (p *RoutingPlugin) GetName() string {
-	return PluginName
-}
+// GetName returns the plugin name.
+func (*RoutingPlugin) GetName() string { return PluginName }
 
-// GetRuleStore returns the rule cache backing this plugin.
-func (p *RoutingPlugin) GetRuleStore() rules.Store {
-	return p.rules
-}
-
-// ReloadComplexityAnalyzerConfig swaps the analyzer used by complexity_tier routing.
-func (p *RoutingPlugin) ReloadComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
-	return p.storeComplexityAnalyzerConfig(config)
-}
-
-// storeComplexityAnalyzerConfig validates and installs the runtime classifier configuration:
-// the Complexity Router page's config, which routing rules read complexity_tier from.
-// Model routers are configured apart from it; see ReloadModelRouter.
-//
-// The config makes no phrase suggestions: those are a model router's. A
-// suggestions block stored before they moved to routers is dropped here, so
-// an incomplete one cannot fail validation and send the config to defaults.
-func (p *RoutingPlugin) storeComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
-	if config != nil && config.Suggestions != nil {
-		withoutSuggestions := *config
-		withoutSuggestions.Suggestions = nil
-		config = &withoutSuggestions
-	}
-	resolved, err := p.resolveRouterConfig(config)
-	if err != nil {
-		return err
-	}
-	p.complexityAnalyzer.Store(complexity.NewComplexityAnalyzerWithConfig(resolved))
-	applyRouterConfig(p.complexityRuntime(), resolved)
+// Cleanup releases runtime state.
+func (p *RoutingPlugin) Cleanup() error {
+	p.snapshot.Store(newSnapshot(nil, nil))
 	return nil
 }
 
-// ComplexityLLMStatus returns the current llm classifier readiness.
-func (p *RoutingPlugin) ComplexityLLMStatus() complexity.LLMStatusInfo {
-	if p.llmClassifier == nil {
-		return complexity.LLMStatusInfo{State: complexity.LLMStatusDisabled}
+// Reload rebuilds the routing snapshot from the config store.
+func (p *RoutingPlugin) Reload(ctx context.Context) error {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	if p.store == nil {
+		p.snapshot.Store(newSnapshot(nil, nil))
+		return nil
 	}
-	return p.llmClassifier.Status()
-}
-
-// RearmComplexitySemanticClassifier restarts semantic warmup after the given
-// provider's own configuration changed (key re-enabled, model list widened).
-// The classifier decides whether the change is worth acting on.
-func (p *RoutingPlugin) RearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
-	if p.semanticClassifier != nil {
-		p.semanticClassifier.RearmForProvider(provider)
-	}
-	p.forEachModelRouter(func(rt *modelRouterRuntime) { rt.semantic.RearmForProvider(provider) })
-}
-
-// ValidateComplexityAnalyzerConfig runs the semantic classifier's own
-// validation before a handler persists a complexity configuration.
-//
-// Semantic configuration also requires the runtime classifier and embedding
-// executor that will apply it. Keyword-only configuration remains valid without
-// either dependency.
-func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
-	resolved, err := complexity.ValidateAndNormalize(config)
+	groups, err := p.store.GetRoutingGroups(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to load routing groups: %w", err)
 	}
-	usesSemantic := resolved.Classifier == complexity.ClassifierSemantic
-	if usesSemantic && resolved.Semantic != nil && p.semanticClassifier == nil {
-		return fmt.Errorf("semantic complexity classifier is unavailable")
-	}
-	if usesSemantic && resolved.Semantic != nil && p.embeddingExecutor() == nil {
-		return fmt.Errorf("semantic complexity embedding executor is unavailable")
-	}
-	if usesSemantic && p.semanticClassifier != nil {
-		if err := p.semanticClassifier.ValidateConfig(resolved); err != nil {
-			return err
-		}
-	}
-	usesDecision := resolved.Classifier == complexity.ClassifierDecision || (resolved.Semantic != nil && resolved.Semantic.Fallback == configstore.ComplexitySemanticFallbackDecision)
-	if usesDecision && p.decisionExecutor() == nil {
-		return fmt.Errorf("decision-model executor is unavailable")
-	}
-	if resolved.Classifier == complexity.ClassifierLLM && p.chatExecutor() == nil {
-		return fmt.Errorf("llm complexity classifier executor is unavailable")
-	}
-	if resolved.SessionRoutingEnabled() && p.sessionStore == nil {
-		return fmt.Errorf("complexity session routing requires a KV store")
-	}
-	return nil
-}
-
-// ComplexitySemanticStatus returns the current semantic classifier readiness.
-func (p *RoutingPlugin) ComplexitySemanticStatus() complexity.SemanticStatusInfo {
-	if p.semanticClassifier == nil {
-		return complexity.SemanticStatusInfo{State: complexity.SemanticStatusDisabled}
-	}
-	return p.semanticClassifier.Status()
-}
-
-// RetryComplexitySemanticWarmup restarts the saved semantic classifier after
-// a failed warmup and reports whether a retry was actually started.
-func (p *RoutingPlugin) RetryComplexitySemanticWarmup() (complexity.SemanticStatusInfo, bool) {
-	if p.semanticClassifier == nil {
-		return complexity.SemanticStatusInfo{State: complexity.SemanticStatusDisabled}, false
-	}
-	return p.semanticClassifier.RetryWarmup()
-}
-
-// ListComplexityGenerations reports the exemplar generations held in the
-// vector stores of every model router, flagging each one some router serves.
-// Routers with identical settings share a generation, so a namespace is
-// listed once and is active if any router serves it.
-func (p *RoutingPlugin) ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error) {
-	if p.semanticClassifier == nil {
-		return []complexity.GenerationInfo{}, nil
-	}
-	generations, err := p.semanticClassifier.ListGenerations(ctx)
+	routes, err := p.store.GetRoutes(ctx)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("failed to load routes: %w", err)
 	}
-	routers := p.modelRouters()
-	if len(routers) == 0 {
-		return generations, nil
-	}
-	index := make(map[string]int, len(generations))
-	for i, generation := range generations {
-		index[generation.Namespace] = i
-	}
-	for _, rt := range routers {
-		if rt.semantic == nil {
-			continue
-		}
-		listed, err := rt.semantic.ListGenerations(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, generation := range listed {
-			if i, seen := index[generation.Namespace]; seen {
-				generations[i].Active = generations[i].Active || generation.Active
-				continue
+	previous := p.snapshot.Load()
+	next := newSnapshot(groups, routes)
+	p.snapshot.Store(next)
+	if previous != nil {
+		for id := range previous.Groups {
+			if _, ok := next.Groups[id]; !ok {
+				p.runtime.DropGroup(id)
 			}
-			index[generation.Namespace] = len(generations)
-			generations = append(generations, generation)
-		}
-	}
-	return generations, nil
-}
-
-// DeleteComplexityGeneration removes one retired exemplar generation.
-func (p *RoutingPlugin) DeleteComplexityGeneration(ctx context.Context, namespace string) error {
-	if p.semanticClassifier == nil {
-		// Reporting success here would tell an operator a generation was removed
-		// when nothing was even asked to remove it.
-		return complexity.ErrClassifierUnavailable
-	}
-	// The classifier can only see its own state, so on its own it would happily
-	// delete a generation another node is serving. The registry knows what every
-	// node has claimed, and is asked the same question the sweep asks before it
-	// reclaims anything.
-	//
-	// The sweep must not come through here: it has already answered this
-	// question and still holds the registry lock, so re-asking would deadlock on
-	// its own lease. It calls deleteComplexityGenerationUnchecked instead.
-	if p.generations != nil {
-		// One operation under the lifecycle lock: a claim arriving between a
-		// separate check and delete would be recorded against a namespace that
-		// is already gone.
-		return p.generations.DeleteIfUnclaimed(ctx, namespace)
-	}
-	return p.deleteComplexityGenerationUnchecked(ctx, namespace)
-}
-
-// deleteComplexityGenerationUnchecked removes a generation without consulting
-// the claims registry.
-//
-// It exists for the sweep, which reaches this while holding the registry lock
-// and having just established that nothing claims the namespace. Re-checking
-// there would block on a lease this node already owns, and every reclamation
-// would fail. The classifier's own guards — the serving generation, in-flight
-// requests, a warm in progress — still apply.
-//
-// With several model routers, a generation one router serves is refused even
-// when the router asked holds it retired, and each router whose store holds it
-// deletes it: a shared vector store holds every router's, an embedded one only
-// its own router's.
-func (p *RoutingPlugin) deleteComplexityGenerationUnchecked(ctx context.Context, namespace string) error {
-	if p.semanticClassifier == nil {
-		return complexity.ErrClassifierUnavailable
-	}
-	if len(p.modelRouters()) == 0 {
-		return p.semanticClassifier.DeleteGeneration(ctx, namespace)
-	}
-	var holders []*complexity.SemanticClassifier
-	for _, rt := range p.allClassifiers() {
-		if rt.semantic == nil {
-			continue
-		}
-		listed, err := rt.semantic.ListGenerations(ctx)
-		if err != nil {
-			return err
-		}
-		for _, generation := range listed {
-			if generation.Namespace != namespace {
-				continue
-			}
-			if generation.Active {
-				return complexity.ErrGenerationActive
-			}
-			holders = append(holders, rt.semantic)
-		}
-	}
-	if len(holders) == 0 {
-		return p.semanticClassifier.DeleteGeneration(ctx, namespace)
-	}
-	for _, holder := range holders {
-		if err := holder.DeleteGeneration(ctx, namespace); err != nil {
-			return err
 		}
 	}
 	return nil
 }
 
-// PreRequestHook evaluates routing rules, then materializes the virtual key's provider choice
-// for whatever provider/model the rules settled on.
-//
-// The order inside this hook is load bearing: a matched rule can rewrite provider, model and
-// fallbacks, so the virtual key's provider allowlist and its load balancer must both see the
-// post-rule values. Both of those belong to the governance plugin and are invoked from here
-// rather than from governance's own hook, which runs earlier so that rules evaluate against a
-// fully stamped context.
-//
-// It handles both normal body-having requests (routing on req.Model) and large-payload
-// streaming requests (routing on LargePayloadMetadata.Model from ctx, since the body is
-// opaque mid-stream).
+// ReloadGroup reloads the snapshot after one group changed.
+func (p *RoutingPlugin) ReloadGroup(ctx context.Context, _ string) error { return p.Reload(ctx) }
+
+// RemoveGroup drops runtime state for a deleted group and reloads.
+func (p *RoutingPlugin) RemoveGroup(ctx context.Context, id string) error {
+	err := p.Reload(ctx)
+	p.runtime.DropGroup(id)
+	return err
+}
+
+// ReloadRoute reloads the snapshot after one route changed.
+func (p *RoutingPlugin) ReloadRoute(ctx context.Context, _ string) error { return p.Reload(ctx) }
+
+// RemoveRoute reloads the snapshot after one route was deleted.
+func (p *RoutingPlugin) RemoveRoute(ctx context.Context, _ string) error { return p.Reload(ctx) }
+
+// Snapshot exposes the current configuration view.
+func (p *RoutingPlugin) Snapshot() *Snapshot { return p.snapshot.Load() }
+
+// HTTP transport hooks: only the response-header hook is used.
+
+func (*RoutingPlugin) HTTPTransportPreAuthHook(*schemas.BifrostContext, *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+
+func (*RoutingPlugin) HTTPTransportPreHook(*schemas.BifrostContext, *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+
+func (*RoutingPlugin) HTTPTransportPostHook(*schemas.BifrostContext, *schemas.HTTPRequest, *schemas.HTTPResponse) error {
+	return nil
+}
+
+func (*RoutingPlugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	return chunk, nil
+}
+
+// HTTPTransportResponseHeadersHook stamps the routing outcome on the response.
+func (*RoutingPlugin) HTTPTransportResponseHeadersHook(ctx *schemas.BifrostContext, _ *schemas.HTTPRequest, resp *schemas.HTTPResponseMetadata) error {
+	state, _ := ctx.Value(ctxKeyRoutingState).(*requestState)
+	if state == nil {
+		return nil
+	}
+	if state.groupName != "" {
+		resp.SetHeader("x-bifrost-route-group", state.groupName)
+	}
+	if state.servedProvider != "" {
+		resp.SetHeader("x-bifrost-routed-model", state.servedProvider+"/"+state.servedModel)
+	} else if state.selected != nil {
+		resp.SetHeader("x-bifrost-routed-model", state.selected.Provider+"/"+state.selected.Model)
+	}
+	if state.groupID != "" {
+		if state.stickyHit {
+			resp.SetHeader("x-bifrost-sticky", "hit")
+		} else {
+			resp.SetHeader("x-bifrost-sticky", "miss")
+		}
+	}
+	return nil
+}
+
+// ctxKeyRoutingState carries the per-request routing state across hooks.
+const ctxKeyRoutingState = schemas.BifrostContextKey("bifrost-routing-state")
+
+// setRoutingDecision publishes the group resolution on the request context so
+// the logging plugin can show which virtual model was asked for and which
+// member actually serves it. Any classification calls already recorded on the
+// context are kept: this only fills the decision fields.
+func setRoutingDecision(ctx *schemas.BifrostContext, state *requestState) {
+	metadata, _ := schemas.RoutingMetadataFromContext(ctx)
+	if metadata == nil {
+		metadata = &schemas.BifrostRoutingMetadata{}
+	}
+	metadata.RouteGroupID = state.groupID
+	metadata.RouteGroupName = state.groupName
+	metadata.RequestedModel = state.requested
+	ctx.SetValue(schemas.BifrostContextKeyRoutingMetadata, metadata)
+}
+
+// markRoutingServed records the member that served the request. It runs on the
+// successful attempt only: failed attempts leave the decision without a served
+// member, which the UI reads as "nothing served this request".
+func markRoutingServed(ctx *schemas.BifrostContext, provider, model string) {
+	metadata, _ := schemas.RoutingMetadataFromContext(ctx)
+	if metadata == nil {
+		return
+	}
+	metadata.ServedProvider = provider
+	metadata.ServedModel = model
+	ctx.SetValue(schemas.BifrostContextKeyRoutingMetadata, metadata)
+}
+
+// pinMemberKey limits the next attempt's key selection to the member's
+// configured key pool, rotating through it attempt by attempt. An empty pool
+// clears the pin so a previous attempt's key cannot leak into this one.
+func pinMemberKey(ctx *schemas.BifrostContext, member Member, attempt int) {
+	if len(member.KeyIDs) == 0 {
+		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "")
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, member.KeyIDs[attempt%len(member.KeyIDs)])
+}
+
+type requestState struct {
+	requestID      string
+	groupID        string
+	groupName      string
+	strategy       string
+	requested      string
+	selected       *Member
+	servedProvider string
+	servedModel    string
+	stickyHit      bool
+	stickyEligible bool
+	sessionKey     string
+	stickyTTL      time.Duration
+	attempts       int
+	unavailable    *schemas.BifrostError
+	degraded       bool
+}
+
+// PreRequestHook decides the group, the members and the fallback chain.
 func (p *RoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
 		return nil
 	}
-
-	scope, ok := p.resolveGovernanceScope(ctx)
-	if !ok {
+	snap := p.snapshot.Load()
+	if snap == nil || len(snap.Groups) == 0 {
 		return nil
 	}
 
-	// Large-payload mode: the body streams to the provider unparsed, so req.Model is
-	// empty for routes where the model lives in the body (OpenAI/Anthropic chat,
-	// responses, etc.). Route on LargePayloadMetadata.Model — the provider's
-	// streaming body rewriter (ApplyLargePayloadRequestBodyWithModelNormalization)
-	// reads metadata.Model when it rewrites the model field in the body prefix, so
-	// mutating it here is what propagates the routing decision to the upstream call.
-	if metadata, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMetadata).(*schemas.LargePayloadMetadata); metadata != nil && metadata.Model != "" {
-		newModel, err := p.routeLargePayloadModel(ctx, scope, metadata.Model, req.RequestType)
-		if err != nil {
-			return err
-		}
-		if newModel != "" && newModel != metadata.Model {
-			metadata.Model = newModel
-		}
-		return nil
-	}
-
-	decision, err := p.applyRoutingRules(ctx, req, scope)
-	if err != nil {
-		return err
-	}
-	// Model routers run after the routing rules and before the virtual key's
-	// allowlist and load balancing, which must see the model they choose.
-	chainFromRouter := p.applyModelRouters(ctx, req, scope)
-
-	_, routedModel, routedFallbacks := req.GetRequestFields()
-	// Here and not in applyRoutingRules: the large-payload path routes a synthetic request and
-	// attaches none of its fallbacks, so only this path carries a chain governance can refuse.
-	// The chain is the model router's when its target replaced it, and the rule's otherwise.
-	switch {
-	case chainFromRouter != "":
-		p.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", chainFromRouter, routedFallbacks)
-	case decision != nil && len(decision.Fallbacks) > 0:
-		p.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineRoutingRule, "Rule", decision.MatchedRuleName, routedFallbacks)
-	}
-
-	// Downstream routing layers (load balancing, model-catalog resolution) intersect their
-	// candidates with this allowlist, so a later layer does not select a provider the request may
-	// not use for the routed model. Core never reads it: governance's PreLLMHook refuses a
-	// disallowed provider or model on every routed LLM attempt. A request with no grant, or with no
-	// permits, has nothing to allow or deny, and publishing is a no-op.
-	p.governance.PublishRoutingAllowlist(ctx, routedModel)
-	return p.governance.LoadBalanceProvider(ctx, req)
-}
-
-// routeLargePayloadModel wraps a model string in a synthetic BifrostRequest, runs the same
-// rule evaluation and virtual key materialization as the main PreRequestHook path, and returns the resolved
-// model (provider-prefixed when a provider was selected, plain model otherwise). Used by the
-// large-payload branch where req.Model is empty because the body wasn't parsed.
-func (p *RoutingPlugin) routeLargePayloadModel(ctx *schemas.BifrostContext, scope rules.GovernanceScope, modelIn string, requestType schemas.RequestType) (string, error) {
-	// Parse a provider-prefixed model string the same way the transport does for
-	// body-having requests, so an explicit prefix like "openai/gpt-4o" lands in
-	// ChatRequest.Provider and rule evaluation honors the caller's routing intent.
-	providerIn, parsedModel := schemas.ParseModelString(modelIn, "")
-	synthetic := &schemas.BifrostRequest{
-		RequestType: requestType,
-		ChatRequest: &schemas.BifrostChatRequest{Provider: providerIn, Model: parsedModel},
-	}
-
-	if _, err := p.applyRoutingRules(ctx, synthetic, scope); err != nil {
-		return modelIn, err
-	}
-
-	// Publish before load balancing, exactly as the body-having path does: the allowlist is
-	// matched against the key's allowed/blacklisted model patterns, which are written against
-	// caller-facing model names. Load balancing may replace the model with a provider-specific
-	// one (RefineModelForProvider), and an allowlist computed from that refined name can come
-	// back empty, which downstream layers read as "no provider permitted".
-	_, routedModel, _ := synthetic.GetRequestFields()
-	p.governance.PublishRoutingAllowlist(ctx, routedModel)
-
-	if err := p.governance.LoadBalanceProvider(ctx, synthetic); err != nil {
-		return modelIn, err
-	}
-
-	provider, model, _ := synthetic.GetRequestFields()
-	if provider != "" {
-		return string(provider) + "/" + model, nil
-	}
-	return model, nil
-}
-
-// applyRoutingRules evaluates routing rules against req and mutates
-// req.Provider/req.Model/req.Fallbacks when a rule matches, returning the matched
-// rules.Decision, or nil when no rule matched. A deployment with no rules configured pays a
-// single map check here and falls through to the virtual key's own provider selection.
-func (p *RoutingPlugin) applyRoutingRules(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, scope rules.GovernanceScope) (*rules.Decision, error) {
-	if !p.rules.HasRules(ctx) {
-		return nil, nil
-	}
-
-	provider, model, _ := req.GetRequestFields()
+	provider, model, existingFallbacks := req.GetRequestFields()
 	if model == "" {
-		return nil, nil
+		return nil
 	}
 
-	requestType := string(req.RequestType)
-	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	queryParams, _ := ctx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string)
-
-	// Set up lazy complexity computation; only runs if a rule's outcome depends on complexity_tier.
-	var computeComplexity func() *complexity.ComplexityResult
-	if p.complexityAnalyzer.Load() != nil {
-		computeComplexity = func() *complexity.ComplexityResult {
-			return p.computeComplexity(ctx, req)
+	group := snap.GroupByModel(model)
+	fromRoute := false
+	if group != nil {
+		if !group.Enabled {
+			p.setUnavailable(ctx, nil, group.Name, fmt.Sprintf("routing group %q is disabled", group.Name))
+			return nil
 		}
+	} else {
+		vkID := virtualKeyIDFromContext(ctx)
+		route := snap.MatchRoute(model, string(provider), vkID)
+		if route == nil {
+			return nil
+		}
+		target := snap.Groups[route.TargetGroupID]
+		if target == nil {
+			p.setUnavailable(ctx, nil, "", fmt.Sprintf("route %q targets a routing group that no longer exists", route.Name))
+			return nil
+		}
+		if !target.Enabled {
+			p.setUnavailable(ctx, target, target.Name, fmt.Sprintf("routing group %q referenced by route %q is disabled", target.Name, route.Name))
+			return nil
+		}
+		group = target
+		fromRoute = true
 	}
 
-	routingCtx := &rules.EvaluationContext{
-		Scope:                    scope,
-		Provider:                 provider,
-		Model:                    model,
-		RequestType:              requestType,
-		Headers:                  headers,
-		QueryParams:              queryParams,
-		BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model, nil, nil, nil),
-		ComputeComplexity:        computeComplexity,
-	}
-
-	p.logger.Debug("[Routing] Built routing context: provider=%s, model=%s, requestType=%s, vk=%s",
-		provider, model, requestType, scope.VirtualKeyID)
-
-	// Evaluate routing rules
-	decision, err := p.engine.EvaluateRoutingRules(ctx, routingCtx)
+	access, err := p.resolveAccess(ctx)
 	if err != nil {
-		p.logger.Error("failed to evaluate routing rules: %v", err)
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelError, fmt.Sprintf("Routing rule evaluation error: %v", err))
-		return nil, nil
-	}
-	if decision == nil {
-		return nil, nil
+		p.logger.Warn("[routing] failed to resolve access for group %s: %v", group.Name, err)
 	}
 
-	p.logger.Debug("[Routing] Routing rule matched: %s", decision.MatchedRuleName)
-
-	if decision.Provider != "" {
-		req.SetProvider(schemas.ModelProvider(decision.Provider))
+	candidates := make([]Member, 0, len(group.Members))
+	for _, member := range group.Members {
+		if !member.Enabled {
+			continue
+		}
+		if access != nil && !providerAllowed(access, member.Provider, member.Model) {
+			continue
+		}
+		candidates = append(candidates, member)
 	}
-	if decision.Model != "" {
-		req.SetModel(decision.Model)
-	}
-
-	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineRoutingRule)
-
-	// Add fallbacks if present; fill in the incoming model for fallbacks that omit it
-	if len(decision.Fallbacks) > 0 {
-		req.SetFallbacks(resolveRuleFallbacks(ctx, schemas.RoutingEngineRoutingRule, "Rule '"+decision.MatchedRuleName+"'", decision.Fallbacks, model))
-	}
-
-	// Pin specific API key by ID if the routing rule specifies one. This uses a dedicated,
-	// non-reserved context key (not BifrostContextKeyAPIKeyID): routing runs inside
-	// PreRequestHook, where core blocks writes to reserved key-selection keys, so a write to
-	// the caller-pin key would be silently dropped. Key selection reads this routing pin first
-	// and resolves it against the configured key pool.
-	if decision.KeyID != "" {
-		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, decision.KeyID)
+	if len(candidates) == 0 {
+		p.setUnavailable(ctx, group, group.Name, fmt.Sprintf("routing group %q has no upstream member the request is allowed to use", group.Name))
+		return nil
 	}
 
-	// TTFT deadline for streaming requests. Core applies it to every attempt but
-	// the last, so it only takes effect when this request has fallbacks.
-	if decision.TTFTTimeout > 0 && bifrost.IsStreamRequestType(req.RequestType) {
-		ctx.SetValue(schemas.BifrostContextKeyStreamFirstTokenTimeout, decision.TTFTTimeout)
+	sessionID := resolveSessionID(ctx, group)
+	sessionKey := ""
+	if sessionID != "" {
+		sessionKey = hashSessionKey(group.ID, virtualKeyIDFromContext(ctx), sessionID)
 	}
 
-	p.logger.Debug("[Routing] Applied routing decision: provider=%s, model=%s, keyID=%s, fallbacks=%v", decision.Provider, decision.Model, decision.KeyID, configstoreTables.RoutingFallbackStrings(decision.Fallbacks))
-	return decision, nil
+	now := time.Now()
+	selection, available := p.runtime.Select(group, candidates, sessionKey, now)
+	if !available {
+		p.setUnavailable(ctx, group, group.Name, fmt.Sprintf("every member of routing group %q is cooling down", group.Name))
+		return nil
+	}
+
+	selected := selection.Members[0]
+	fallbacks := buildFallbacks(selection.Members, existingFallbacks)
+
+	req.SetProvider(schemas.ModelProvider(selected.Provider))
+	req.SetModel(selected.Model)
+	req.SetFallbacks(fallbacks)
+
+	ttl := time.Duration(group.StickyTTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	state := &requestState{
+		requestID:      requestIDFromContext(ctx),
+		groupID:        group.ID,
+		groupName:      group.Name,
+		strategy:       group.Strategy,
+		requested:      model,
+		selected:       &selected,
+		stickyHit:      selection.StickyHit,
+		stickyEligible: group.StickyEnabled && sessionKey != "",
+		sessionKey:     sessionKey,
+		stickyTTL:      ttl,
+		degraded:       selection.Degraded,
+	}
+	if fromRoute && provider != "" {
+		// A route may rewrite an already provider-qualified request; the
+		// selected provider supersedes it.
+		state.requested = model
+	}
+	ctx.SetValue(ctxKeyRoutingState, state)
+	pinMemberKey(ctx, selected, 0)
+	setRoutingDecision(ctx, state)
+	// The decision must exist before the caller identity is attached to it.
+	p.runtime.StartDecision(state.requestID, now)
+	// Who called is part of the board's picture: the caller's address and agent
+	// label the connection lane.
+	p.runtime.UpdateDecision(state.requestID, func(d *Decision) {
+		if ip, ok := ctx.Value(schemas.BifrostContextKeyCallerAddr).(string); ok && ip != "" {
+			d.ClientIP = ip
+		} else if ip, ok := ctx.Value(schemas.BifrostContextKeyClientIP).(string); ok {
+			d.ClientIP = ip
+		}
+		if ua, ok := ctx.Value(schemas.BifrostContextKeyUserAgent).(string); ok {
+			d.UserAgent = ua
+		}
+	})
+	if state.stickyEligible {
+		p.runtime.RecordSticky(selection.StickyHit)
+	}
+	p.runtime.UpdateDecision(state.requestID, func(d *Decision) {
+		d.GroupID = group.ID
+		d.GroupName = group.Name
+		d.RequestedModel = model
+		d.Strategy = group.Strategy
+		d.SelectedProvider = selected.Provider
+		d.SelectedModel = selected.Model
+		d.StickyHit = selection.StickyHit
+		d.StickyEligible = state.stickyEligible
+	})
+	return nil
 }
 
-// PreLLMHook implements schemas.LLMPlugin (no-op).
-func (p *RoutingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+// PreLLMHook records the attempt on the context and short-circuits when the
+// group cannot serve the request at all.
+func (p *RoutingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	state, _ := ctx.Value(ctxKeyRoutingState).(*requestState)
+	if state == nil {
+		return req, nil, nil
+	}
+	if state.unavailable != nil {
+		return req, &schemas.LLMPluginShortCircuit{Error: state.unavailable}, nil
+	}
+	provider, model, _ := req.GetRequestFields()
+	state.attempts++
+	ctx.SetValue(ctxKeyRoutingAttempt, attempt{Provider: string(provider), Model: model, At: time.Now()})
+	if group := p.snapshot.Load().Groups[state.groupID]; group != nil {
+		if member, ok := findMember(group, string(provider), model); ok {
+			// Retries walk the member's key pool instead of hammering the same key.
+			pinMemberKey(ctx, member, state.attempts-1)
+		}
+	}
+	p.runtime.UpdateDecision(state.requestID, func(d *Decision) {
+		d.Attempts = state.attempts
+	})
 	return req, nil, nil
 }
 
-// PostLLMHook stamps routing-classification telemetry onto the response.
-// Routing's post hook runs before governance's (post hooks run in reverse
-// pre-hook order), so the stamp is visible to governance cost calculation and
-// every later post-hook consumer.
+type attempt struct {
+	Provider string
+	Model    string
+	At       time.Time
+}
+
+const ctxKeyRoutingAttempt = schemas.BifrostContextKey("bifrost-routing-attempt")
+
+// PostLLMHook updates cooldowns, session affinity and the decision record.
 func (p *RoutingPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-	if ctx != nil && resp != nil {
-		final := false
-		if extraFields := resp.GetExtraFields(); extraFields != nil {
-			final = !bifrost.IsStreamRequestType(extraFields.RequestType) || bifrost.IsFinalChunk(ctx)
-			stampRoutingMetadata(ctx, resp, extraFields.RequestType, final)
+	state, _ := ctx.Value(ctxKeyRoutingState).(*requestState)
+	if state == nil {
+		return resp, bifrostErr, nil
+	}
+	att, _ := ctx.Value(ctxKeyRoutingAttempt).(attempt)
+	now := time.Now()
+
+	group := p.snapshot.Load().Groups[state.groupID]
+	if group == nil {
+		return resp, bifrostErr, nil
+	}
+	member, isMember := findMember(group, att.Provider, att.Model)
+
+	if bifrostErr == nil {
+		if isMember {
+			p.runtime.ClearCooldown(member.Key())
+			p.runtime.FinishProbe(group.ID)
+			if state.stickyEligible {
+				p.runtime.BindSticky(state.sessionKey, member.Key(), state.stickyTTL, now)
+			}
+		} else {
+			p.runtime.FinishProbe(group.ID)
 		}
-		if bifrostErr == nil && final {
-			p.persistComplexityTurnTier(ctx)
+		state.servedProvider = att.Provider
+		state.servedModel = att.Model
+		markRoutingServed(ctx, att.Provider, att.Model)
+		// Core records the key it selected; capture it so the board can show
+		// which of the member's keys actually served the request.
+		selectedKeyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
+		selectedKeyName, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyName).(string)
+		if selectedKeyID != "" || selectedKeyName != "" {
+			p.runtime.UpdateDecision(state.requestID, func(d *Decision) {
+				d.SelectedKeyID = selectedKeyID
+				d.SelectedKeyName = selectedKeyName
+			})
+		}
+		p.runtime.RecordSuccess(state.requestID, att.Provider, att.Model)
+		return resp, bifrostErr, nil
+	}
+
+	class := classifyError(bifrostErr)
+	if isMember {
+		if d, ok := cooldownFor(class, bifrostErr, now); ok {
+			p.runtime.SetCooldown(member.Key(), d, class, now)
+		}
+		if class != "" {
+			p.runtime.FinishProbe(group.ID)
 		}
 	}
+	p.runtime.RecordFailure(state.requestID, class)
 	return resp, bifrostErr, nil
 }
 
-// persistComplexityTurnTier refreshes session tier state only after a served turn.
-func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
-	if p.turnTierStore == nil || ctx == nil {
-		return
+// resolveAccess asks governance what the request may reach. A missing
+// governance plugin leaves candidates unfiltered; the per-attempt governance
+// hook still enforces authorization.
+func (p *RoutingPlugin) resolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error) {
+	if p.governance == nil {
+		return nil, nil
 	}
-	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
-	if sessionID == "" {
-		return
+	return p.governance.ResolveAccess(ctx)
+}
+
+func providerAllowed(access schemas.Access, provider, model string) bool {
+	if access == nil {
+		return true
 	}
-	// One request can be classified for a routing rule's complexity_tier and
-	// by the model router that takes it. Each keeps its own tier, so a
-	// continuation resumes each on the tier it gave this turn.
-	tiers, _ := ctx.Value(modelRouterTiersKey{}).(map[string]routerTier)
-	for routerID, entry := range tiers {
-		if entry.result == nil || entry.result.Tier == "" {
-			continue
+	for _, candidate := range access.ProvidersForModel(model) {
+		if candidate.Provider == provider {
+			return true
 		}
-		if err := p.turnTierStore.save(complexityTurnTierKeyFor(ctx, routerID), entry.result.Tier, complexityTurnTierTTL(ctx)); err != nil {
-			p.logComplexitySessionStoreError("persist continuation tier", err)
+	}
+	return false
+}
+
+func buildFallbacks(groupMembers []Member, userFallbacks []schemas.Fallback) []schemas.Fallback {
+	seen := make(map[string]struct{})
+	fallbacks := make([]schemas.Fallback, 0, len(groupMembers)+len(userFallbacks))
+	add := func(f schemas.Fallback) {
+		key := string(f.Provider) + "|" + f.Model
+		if _, ok := seen[key]; ok {
+			return
 		}
+		seen[key] = struct{}{}
+		fallbacks = append(fallbacks, f)
+	}
+	groupBudget := len(groupMembers) - 1
+	if groupBudget > maxGroupAttempts-1 {
+		groupBudget = maxGroupAttempts - 1
+	}
+	for i := 1; i <= groupBudget; i++ {
+		member := groupMembers[i]
+		add(schemas.Fallback{Provider: schemas.ModelProvider(member.Provider), Model: member.Model})
+	}
+	for _, fallback := range userFallbacks {
+		if len(fallbacks)+1 >= maxTotalAttempts {
+			break
+		}
+		add(fallback)
+	}
+	return fallbacks
+}
+
+func findMember(group *Group, provider, model string) (Member, bool) {
+	for _, member := range group.Members {
+		if member.Provider == provider && member.Model == model {
+			return member, true
+		}
+	}
+	return Member{}, false
+}
+
+// classifyError maps an attempt error to a cooldown class. Empty means "do not
+// cool down".
+func classifyError(bifrostErr *schemas.BifrostError) string {
+	if bifrostErr == nil {
+		return ""
+	}
+	status := 0
+	if bifrostErr.StatusCode != nil {
+		status = *bifrostErr.StatusCode
+	}
+	typeName := ""
+	if bifrostErr.Type != nil {
+		typeName = strings.ToLower(*bifrostErr.Type)
+	}
+	switch {
+	case status == 429:
+		return "rate_limit"
+	case status == 401 || status == 403:
+		return "auth"
+	case status >= 500 && status <= 599:
+		return "server_error"
+	case status == 400 || status == 404 || status == 422:
+		return "client_error"
+	case status == 499 || strings.Contains(typeName, "cancel"):
+		return "cancelled"
+	case strings.Contains(typeName, "timeout") || strings.Contains(typeName, "deadline"):
+		return "timeout"
+	case status == 0:
+		if strings.Contains(typeName, "network") || strings.Contains(typeName, "connection") {
+			return "network"
+		}
+	}
+	return ""
+}
+
+func cooldownFor(class string, bifrostErr *schemas.BifrostError, now time.Time) (time.Duration, bool) {
+	switch class {
+	case "rate_limit":
+		if bifrostErr.ExtraFields.RetryAfter > 0 {
+			return time.Duration(bifrostErr.ExtraFields.RetryAfter) * time.Millisecond, true
+		}
+		return 30 * time.Second, true
+	case "server_error", "timeout", "network":
+		return 30 * time.Second, true
+	case "auth":
+		return 10 * time.Minute, true
+	default:
+		return 0, false
 	}
 }
 
-// Cleanup implements schemas.BasePlugin.
-func (p *RoutingPlugin) Cleanup() error {
-	p.cleanupOnce.Do(func() {
-		if p.generationsCancel != nil {
-			p.generationsCancel()
-			p.generationsWg.Wait()
-		}
-		// A run this node is doing itself holds the classifier's serving
-		// space, and capture's writer may still be writing to a store the
-		// classifier owns: both stop before the classifier does.
-		p.closeComplexitySuggestions()
-		p.closeComplexityCapture()
-		p.closeModelRouters()
-		if p.semanticClassifier != nil {
-			if err := p.semanticClassifier.Close(); err != nil {
-				p.logger.Warn("[Routing] failed to close semantic classifier: %v", err)
+func resolveSessionID(ctx *schemas.BifrostContext, group *Group) string {
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	if len(headers) > 0 {
+		if group != nil && group.StickyHeader != "" {
+			if v := strings.TrimSpace(headers[group.StickyHeader]); v != "" {
+				return v
 			}
 		}
-		p.logger.Debug("[Routing] plugin cleaned up")
+		for _, alias := range sessionHeaderAliases {
+			if v := strings.TrimSpace(headers[alias]); v != "" {
+				return v
+			}
+		}
+	}
+	if group != nil && group.StickyFingerprint {
+		if fp := requestFingerprint(ctx, group); fp != "" {
+			return fp
+		}
+	}
+	return ""
+}
+
+// requestFingerprint is the opt-in weak affinity mode: it hashes the system
+// prompt and the first user message so clients that send no session header can
+// still be bound. It is off by default because two independent conversations
+// sharing a prefix would collapse onto one member.
+func requestFingerprint(ctx *schemas.BifrostContext, group *Group) string {
+	raw, _ := ctx.Value(ctxKeyRoutingFingerprintInput).(string)
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("fingerprint|" + group.ID + "|" + raw))
+	return "fp:" + hex.EncodeToString(sum[:16])
+}
+
+// SetFingerprintInput publishes the text used by fingerprint affinity. The
+// HTTP transport calls it with the system and first user message prefixes;
+// until then fingerprint mode simply has nothing to hash.
+const ctxKeyRoutingFingerprintInput = schemas.BifrostContextKey("bifrost-routing-fingerprint-input")
+
+func hashSessionKey(groupID, virtualKeyID, sessionID string) string {
+	sum := sha256.Sum256([]byte(groupID + "|" + virtualKeyID + "|" + sessionID))
+	return groupID + "|" + hex.EncodeToString(sum[:])
+}
+
+func virtualKeyIDFromContext(ctx *schemas.BifrostContext) string {
+	if v, ok := ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func requestIDFromContext(ctx *schemas.BifrostContext) string {
+	if v, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); ok && v != "" {
+		return v
+	}
+	return uuid.NewString()
+}
+
+func (p *RoutingPlugin) setUnavailable(ctx *schemas.BifrostContext, group *Group, groupName, message string) {
+	status := 503
+	code := "routing_group_unavailable"
+	errType := "routing_unavailable"
+	state := &requestState{
+		requestID: requestIDFromContext(ctx),
+		groupName: groupName,
+		unavailable: &schemas.BifrostError{
+			StatusCode:     &status,
+			Type:           &errType,
+			AllowFallbacks: schemas.Ptr(false),
+			Error: &schemas.ErrorField{
+				Type:    &errType,
+				Code:    &code,
+				Message: message,
+			},
+		},
+	}
+	if group != nil {
+		state.groupID = group.ID
+		state.strategy = group.Strategy
+	}
+	ctx.SetValue(ctxKeyRoutingState, state)
+	p.runtime.StartDecision(state.requestID, time.Now())
+	p.runtime.UpdateDecision(state.requestID, func(d *Decision) {
+		d.Status = "failed"
+		d.ErrorClass = "unavailable"
+		if group != nil {
+			d.GroupID = group.ID
+			d.GroupName = group.Name
+		} else {
+			d.GroupName = groupName
+		}
 	})
-	return nil
+}
+
+// --- Read APIs used by the HTTP handler -------------------------------------
+
+// GroupOverview is one row of the overview dashboard.
+type GroupOverview struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ModelName     string `json:"model_name"`
+	Strategy      string `json:"strategy"`
+	Enabled       bool   `json:"enabled"`
+	MemberCount   int    `json:"member_count"`
+	HealthyCount  int    `json:"healthy_count"`
+	StickyEnabled bool   `json:"sticky_enabled"`
+	RouteCount    int    `json:"route_count"`
+}
+
+// Overview is the dashboard payload. Statistics and decisions are node-local.
+type Overview struct {
+	Groups         []GroupOverview `json:"groups"`
+	Stats          Stats           `json:"stats"`
+	Decisions      []Decision      `json:"decisions"`
+	StickyBindings int             `json:"sticky_bindings"`
+	RuntimeMode    string          `json:"runtime_mode"`
+	TotalGroups    int             `json:"total_groups"`
+	TotalRoutes    int             `json:"total_routes"`
+	EnabledGroups  int             `json:"enabled_groups"`
+}
+
+// Changes returns the runtime's dashboard wake-up signal.
+func (p *RoutingPlugin) Changes() <-chan struct{} {
+	return p.runtime.Changes()
+}
+
+// NotifyChange wakes dashboard readers after a configuration reload.
+func (p *RoutingPlugin) NotifyChange() {
+	p.runtime.NotifyChange()
+}
+
+// Overview builds the dashboard payload.
+func (p *RoutingPlugin) Overview(limit int) Overview {
+	snap := p.snapshot.Load()
+	out := Overview{RuntimeMode: "in-memory-node", Groups: []GroupOverview{}}
+	if snap == nil {
+		return out
+	}
+	now := time.Now()
+	counts := make(map[string]int)
+	for _, route := range snap.Routes {
+		counts[route.TargetGroupID]++
+		out.TotalRoutes++
+	}
+	for _, group := range snap.Groups {
+		row := GroupOverview{
+			ID:            group.ID,
+			Name:          group.Name,
+			ModelName:     group.ModelName,
+			Strategy:      group.Strategy,
+			Enabled:       group.Enabled,
+			StickyEnabled: group.StickyEnabled,
+			RouteCount:    counts[group.ID],
+		}
+		cooling := p.runtime.Cooldowns(group.ID, now)
+		for _, member := range group.Members {
+			if !member.Enabled {
+				continue
+			}
+			row.MemberCount++
+			if _, ok := cooling[member.Key()]; !ok {
+				row.HealthyCount++
+			}
+		}
+		out.Groups = append(out.Groups, row)
+		out.TotalGroups++
+		if group.Enabled {
+			out.EnabledGroups++
+		}
+	}
+	sort.Slice(out.Groups, func(a, b int) bool { return out.Groups[a].Name < out.Groups[b].Name })
+	out.Stats = p.runtime.StatsSnapshot()
+	out.Decisions = p.runtime.Decisions(limit)
+	out.StickyBindings = p.runtime.StickyCount()
+	return out
+}
+
+// MemberHealth is one member's node-local health state.
+type MemberHealth struct {
+	GroupID      string     `json:"group_id"`
+	GroupName    string     `json:"group_name"`
+	Provider     string     `json:"provider"`
+	Model        string     `json:"model"`
+	Weight       int        `json:"weight"`
+	Enabled      bool       `json:"enabled"`
+	Cooling      bool       `json:"cooling"`
+	CoolingUntil *time.Time `json:"cooling_until,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+	Failures     int        `json:"failures,omitempty"`
+}
+
+// Health lists every member with its cooldown state.
+func (p *RoutingPlugin) Health() []MemberHealth {
+	snap := p.snapshot.Load()
+	if snap == nil {
+		return nil
+	}
+	now := time.Now()
+	var out []MemberHealth
+	for _, group := range snap.Groups {
+		cooling := p.runtime.Cooldowns(group.ID, now)
+		for _, member := range group.Members {
+			row := MemberHealth{
+				GroupID:   group.ID,
+				GroupName: group.Name,
+				Provider:  member.Provider,
+				Model:     member.Model,
+				Weight:    member.Weight,
+				Enabled:   member.Enabled,
+			}
+			if entry, ok := cooling[member.Key()]; ok {
+				until := entry.Until
+				row.Cooling = true
+				row.CoolingUntil = &until
+				row.Reason = entry.Reason
+				row.Failures = entry.Failures
+			}
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// DecisionList returns the decision ring newest first.
+func (p *RoutingPlugin) DecisionList(limit int) []Decision { return p.runtime.Decisions(limit) }
+
+// MemberView is one ordered candidate in a route test.
+type MemberView struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Weight   int    `json:"weight"`
+	Position int    `json:"position"`
+}
+
+// RouteTestResult is the read-only result of POST /api/routing/routes/test.
+type RouteTestResult struct {
+	Matched          bool         `json:"matched"`
+	Source           string       `json:"source,omitempty"`
+	RouteID          string       `json:"route_id,omitempty"`
+	RouteName        string       `json:"route_name,omitempty"`
+	GroupID          string       `json:"group_id,omitempty"`
+	GroupName        string       `json:"group_name,omitempty"`
+	ModelName        string       `json:"model_name,omitempty"`
+	Strategy         string       `json:"strategy,omitempty"`
+	Enabled          bool         `json:"enabled"`
+	SelectedProvider string       `json:"selected_provider,omitempty"`
+	SelectedModel    string       `json:"selected_model,omitempty"`
+	OrderedMembers   []MemberView `json:"ordered_members,omitempty"`
+	Reason           string       `json:"reason,omitempty"`
+}
+
+// TestMatch resolves a request against the snapshot without consuming cursors,
+// SWRR budgets or sticky bindings.
+func (p *RoutingPlugin) TestMatch(model, provider, virtualKeyID string) RouteTestResult {
+	snap := p.snapshot.Load()
+	if snap == nil {
+		return RouteTestResult{Reason: "no routing configuration loaded"}
+	}
+	group := snap.GroupByModel(model)
+	result := RouteTestResult{Source: "model"}
+	var route *Route
+	if group == nil {
+		route = snap.MatchRoute(model, provider, virtualKeyID)
+		if route == nil {
+			return RouteTestResult{Reason: "no group or route matched"}
+		}
+		group = snap.Groups[route.TargetGroupID]
+		if group == nil {
+			return RouteTestResult{Reason: "route targets a missing group"}
+		}
+		result.Source = "route"
+		result.RouteID = route.ID
+		result.RouteName = route.Name
+	}
+	result.Matched = true
+	result.GroupID = group.ID
+	result.GroupName = group.Name
+	result.ModelName = group.ModelName
+	result.Strategy = group.Strategy
+	result.Enabled = group.Enabled
+	ordered := make([]Member, 0, len(group.Members))
+	for _, member := range group.Members {
+		if member.Enabled {
+			ordered = append(ordered, member)
+		}
+	}
+	sort.SliceStable(ordered, func(a, b int) bool { return ordered[a].Position < ordered[b].Position })
+	for _, member := range ordered {
+		result.OrderedMembers = append(result.OrderedMembers, MemberView{
+			Provider: member.Provider,
+			Model:    member.Model,
+			Weight:   member.Weight,
+			Position: member.Position,
+		})
+	}
+	if len(ordered) > 0 {
+		result.SelectedProvider = ordered[0].Provider
+		result.SelectedModel = ordered[0].Model
+	}
+	if !group.Enabled {
+		result.Reason = "group is disabled"
+	}
+	return result
+}
+
+// ModelNameTaken reports whether another group already owns a model name key.
+func (p *RoutingPlugin) ModelNameTaken(modelName, excludeGroupID string) bool {
+	snap := p.snapshot.Load()
+	if snap == nil {
+		return false
+	}
+	group, ok := snap.ByModelKey[configstoreTables.NormalizeModelNameKey(modelName)]
+	if !ok {
+		return false
+	}
+	return group.ID != excludeGroupID
+}
+
+// GroupModels advertises enabled groups' virtual model names on /v1/models.
+func (p *RoutingPlugin) GroupModels() []schemas.Model {
+	snap := p.snapshot.Load()
+	if snap == nil {
+		return nil
+	}
+	owner := "bifrost-routing"
+	models := make([]schemas.Model, 0, len(snap.Groups))
+	for _, group := range snap.Groups {
+		if !group.Enabled {
+			continue
+		}
+		description := group.Description
+		models = append(models, schemas.Model{
+			ID:              group.ModelName,
+			Name:            &group.Name,
+			OwnedBy:         &owner,
+			Description:     &description,
+			ContextLength:   group.ModelContext,
+			MaxOutputTokens: group.MaxOutputTokens,
+		})
+	}
+	return models
 }

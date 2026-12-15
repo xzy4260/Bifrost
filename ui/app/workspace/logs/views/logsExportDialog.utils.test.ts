@@ -149,8 +149,6 @@ describe("Logs Export Workflow & Pagination Logic", () => {
 			content_search: "rate limit",
 			session_id: "session-xyz",
 			virtual_key_ids: ["vk-1"],
-			team_ids: ["team-1"],
-			customer_ids: ["cust-1"],
 		};
 
 		const summary = formatActiveFiltersSummary(filters);
@@ -160,8 +158,6 @@ describe("Logs Export Workflow & Pagination Logic", () => {
 		expect(summary).toContain("status: error");
 		expect(summary).toContain('session "session-xyz"');
 		expect(summary).toContain("virtual keys (1)");
-		expect(summary).toContain("teams (1)");
-		expect(summary).toContain("customers (1)");
 	});
 
 	it("generates CSV without exposing prompt or response bodies", () => {

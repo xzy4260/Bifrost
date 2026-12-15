@@ -28,7 +28,6 @@ import { metadataFilterQueryValue, normalizeMetadataFilters } from "@/lib/utils/
 import { getPeriodTimezone, withPeriodTimezone } from "@/lib/utils/timeRange";
 import { baseApi } from "./baseApi";
 import { GetLogByIdArg, normalizeGetLogByIdArg } from "./logsApi.utils";
-import { RoutingRule } from "@/lib/types/routingRules";
 
 // Helper function to build filter params
 function buildFilterParams(filters: LogFilters): Record<string, string | number> {
@@ -58,15 +57,6 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.virtual_key_ids && filters.virtual_key_ids.length > 0) {
 		params.virtual_key_ids = filters.virtual_key_ids.join(",");
 	}
-	if (filters.routing_rule_ids && filters.routing_rule_ids.length > 0) {
-		params.routing_rule_ids = filters.routing_rule_ids.join(",");
-	}
-	if (filters.model_router_ids && filters.model_router_ids.length > 0) {
-		params.model_router_ids = filters.model_router_ids.join(",");
-	}
-	if (filters.routing_engine_used && filters.routing_engine_used.length > 0) {
-		params.routing_engine_used = filters.routing_engine_used.join(",");
-	}
 	if (filters.stop_reasons && filters.stop_reasons.length > 0) {
 		params.stop_reasons = filters.stop_reasons.join(",");
 	}
@@ -75,12 +65,6 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	}
 	if (filters.guardrail_outcomes && filters.guardrail_outcomes.length > 0) {
 		params.guardrail_outcomes = filters.guardrail_outcomes.join(",");
-	}
-	if (filters.complexity_tiers && filters.complexity_tiers.length > 0) {
-		params.complexity_tiers = filters.complexity_tiers.join(",");
-	}
-	if (filters.complexity_mechanisms && filters.complexity_mechanisms.length > 0) {
-		params.complexity_mechanisms = filters.complexity_mechanisms.join(",");
 	}
 	if (filters.agent_names && filters.agent_names.length > 0) {
 		params.agent_names = filters.agent_names.join(",");
@@ -111,21 +95,6 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	}
 	if (filters.content_search) params.content_search = filters.content_search;
 	if (filters.request_id) params.request_id = filters.request_id;
-	if (filters.user_ids && filters.user_ids.length > 0) {
-		params.user_ids = filters.user_ids.join(",");
-	}
-	if (filters.team_ids && filters.team_ids.length > 0) {
-		params.team_ids = filters.team_ids.join(",");
-	}
-	if (filters.customer_ids && filters.customer_ids.length > 0) {
-		params.customer_ids = filters.customer_ids.join(",");
-	}
-	if (filters.business_unit_ids && filters.business_unit_ids.length > 0) {
-		params.business_unit_ids = filters.business_unit_ids.join(",");
-	}
-	if (filters.project_ids && filters.project_ids.length > 0) {
-		params.project_ids = filters.project_ids.join(",");
-	}
 	if (filters.apps && filters.apps.length > 0) {
 		params.apps = JSON.stringify(filters.apps);
 	}
@@ -428,17 +397,10 @@ export const logsApi = baseApi.injectEndpoints({
 				aliases?: string[];
 				selected_keys?: RedactedDBKey[];
 				virtual_keys?: VirtualKey[];
-				routing_rules?: RoutingRule[];
-				routing_engines?: string[];
 				stop_reasons?: string[];
 				tool_call_names?: string[];
 				apps?: string[];
 				user_agents?: string[];
-				teams?: { id: string; name: string }[];
-				customers?: { id: string; name: string }[];
-				users?: { id: string; name: string }[];
-				business_units?: { id: string; name: string }[];
-				projects?: { id: string; name: string }[];
 				topics?: { id: string; name: string }[];
 				metadata_keys?: Record<string, string[]>;
 			},
