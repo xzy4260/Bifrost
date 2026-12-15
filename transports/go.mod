@@ -251,3 +251,7 @@ replace github.com/maximhq/bifrost/core => ../core
 replace github.com/maximhq/bifrost/framework => ../framework
 
 replace github.com/maximhq/bifrost/plugins/modelcatalogresolver => ../plugins/modelcatalogresolver
+
+replace github.com/maximhq/bifrost/plugins/logging => ../plugins/logging
+
+replace github.com/maximhq/bifrost/plugins/routing => ../plugins/routing
