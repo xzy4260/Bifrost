@@ -145,6 +145,24 @@ export default function RoutingGroupSheet({ group, onClose }: RoutingGroupSheetP
 		setDraft((current) => ({ ...current, members: [...current.members, createMemberDraft(key)] }));
 	};
 
+	const addModelForProvider = (index: number) => {
+		setDraft((current) => {
+			const source = current.members[index];
+			if (!source?.provider) return current;
+			const key = `member-${memberKeyRef.current}`;
+			memberKeyRef.current += 1;
+			const next = [...current.members];
+			next.splice(index + 1, 0, {
+				...createMemberDraft(key),
+				provider: source.provider,
+				weight: source.weight,
+				enabled: source.enabled,
+				keyIds: [...source.keyIds],
+			});
+			return { ...current, members: next };
+		});
+	};
+
 	const updateMember = (index: number, patch: Partial<GroupDraft["members"][number]>) => {
 		setDraft((current) => ({
 			...current,
@@ -456,17 +474,25 @@ export default function RoutingGroupSheet({ group, onClose }: RoutingGroupSheetP
 												</div>
 											<div className="space-y-1">
 												<Label className="text-muted-foreground text-xs">{t("routingEngine.fields.weight")}</Label>
-												<Input
-													className="h-8"
-													type="number"
-													min={MIN_MEMBER_WEIGHT}
-													max={MAX_MEMBER_WEIGHT}
-													value={member.weight}
+																<Input
+																	className="h-8"
+																	type="number"
+																	min={MIN_MEMBER_WEIGHT}
+																	max={MAX_MEMBER_WEIGHT}
+																	step={0.1}
+																	value={member.weight}
 													onChange={(event) => updateMember(index, { weight: Number(event.target.value) })}
-													aria-invalid={!!memberErrors?.weight}
-												/>
-											</div>
-										</div>
+																	aria-invalid={!!memberErrors?.weight}
+																/>
+															</div>
+												</div>
+
+												{member.provider && (
+													<Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => addModelForProvider(index)}>
+														<Plus className="mr-1 h-3.5 w-3.5" />
+														{t("routingEngine.actions.addModel", { defaultValue: "Add another model" })}
+													</Button>
+												)}
 
 										<div className="space-y-1">
 											<Label className="text-muted-foreground text-xs">{t("routingEngine.fields.keys")}</Label>

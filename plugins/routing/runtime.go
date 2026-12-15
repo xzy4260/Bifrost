@@ -65,7 +65,7 @@ type Stats struct {
 type groupState struct {
 	version uint64
 	cursor  uint32
-	swrr    map[string]int
+	swrr    map[string]float64
 }
 
 // Runtime holds node-local request state: cursors, SWRR budgets, session
@@ -136,7 +136,7 @@ type Selection struct {
 func (rt *Runtime) stateFor(g *Group) *groupState {
 	st, ok := rt.groups[g.ID]
 	if !ok || st.version != g.ConfigVersion {
-		st = &groupState{version: g.ConfigVersion, swrr: make(map[string]int)}
+		st = &groupState{version: g.ConfigVersion, swrr: make(map[string]float64)}
 		rt.groups[g.ID] = st
 		rt.dropStickyForGroupLocked(g.ID)
 	}
@@ -275,17 +275,17 @@ func (rt *Runtime) expiryLocked(memberKey string) time.Time {
 
 // swrrLocked runs one smooth-weighted-round-robin step.
 func (rt *Runtime) swrrLocked(st *groupState, members []Member) Member {
-	total := 0
+	total := 0.0
 	for _, member := range members {
 		weight := member.Weight
 		if weight <= 0 {
-			weight = 1
+			weight = 0.1
 		}
 		st.swrr[member.Key()] += weight
 		total += weight
 	}
 	var selected Member
-	best := -1
+	best := -1.0
 	for _, member := range members {
 		cur := st.swrr[member.Key()]
 		if cur > best {

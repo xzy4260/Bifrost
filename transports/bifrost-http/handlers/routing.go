@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -61,11 +62,11 @@ func NewRoutingHandler(manager RoutingManager, configStore configstore.ConfigSto
 
 // MemberPayload is one member in a create/update request.
 type MemberPayload struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Weight   int    `json:"weight"`
-	Position int    `json:"position"`
-	Enabled  *bool  `json:"enabled,omitempty"`
+	Provider string   `json:"provider"`
+	Model    string   `json:"model"`
+	Weight   *float64 `json:"weight,omitempty"`
+	Position int      `json:"position"`
+	Enabled  *bool    `json:"enabled,omitempty"`
 	// KeyIDs limits the member to specific provider keys; empty uses them all.
 	KeyIDs []string `json:"key_ids,omitempty"`
 }
@@ -545,12 +546,12 @@ func buildGroupFromRequest(req *CreateRoutingGroupRequest) (*configstoreTables.T
 		if provider == "" || model == "" {
 			return nil, fmt.Errorf("member %d: provider and model are required", index+1)
 		}
-		weight := payload.Weight
-		if weight == 0 {
-			weight = 1
+		weight := 1.0
+		if payload.Weight != nil {
+			weight = *payload.Weight
 		}
-		if weight < 1 || weight > 1000 {
-			return nil, fmt.Errorf("member %s/%s: weight must be between 1 and 1000", provider, model)
+		if weight < 0.1 || weight > 2 || math.Round(weight*10)/10 != weight {
+			return nil, fmt.Errorf("member %s/%s: weight must be between 0.1 and 2.0 with at most one decimal place", provider, model)
 		}
 		key := strings.ToLower(provider) + "|" + model
 		if _, duplicate := seen[key]; duplicate {

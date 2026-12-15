@@ -31,7 +31,7 @@ type Member struct {
 	ID       string
 	Provider string
 	Model    string
-	Weight   int
+	Weight   float64
 	Position int
 	Enabled  bool
 	// KeyIDs limits the member to specific provider keys; empty means all of them.

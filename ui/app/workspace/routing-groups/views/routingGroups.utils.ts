@@ -203,7 +203,7 @@ export function validateGroupDraft(draft: GroupDraft, availability: { taken: boo
 		const fieldErrors: MemberFieldErrors = {};
 		if (!member.provider.trim()) fieldErrors.provider = i18n.t("routingEngine.validation.memberProviderRequired", { ns: "models" });
 		if (!member.model.trim()) fieldErrors.model = i18n.t("routingEngine.validation.memberModelRequired", { ns: "models" });
-		if (!Number.isFinite(member.weight) || member.weight < MIN_MEMBER_WEIGHT || member.weight > MAX_MEMBER_WEIGHT) {
+		if (!Number.isFinite(member.weight) || Math.round(member.weight * 10) / 10 !== member.weight || member.weight < MIN_MEMBER_WEIGHT || member.weight > MAX_MEMBER_WEIGHT) {
 			fieldErrors.weight = i18n.t("routingEngine.validation.weightRange", {
 				ns: "models",
 				min: MIN_MEMBER_WEIGHT,

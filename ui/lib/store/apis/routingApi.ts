@@ -42,7 +42,7 @@ export const routingApi = routingBaseApi.injectEndpoints({
 			query: (payload) => ({
 				url: "/routing/groups",
 				method: "POST",
-				body: payload,
+				body: normalizeRoutingGroupPayload(payload),
 			}),
 			// The catalog lists a group's virtual model as a read-only row, so it
 			// has to be pulled again whenever groups change.
@@ -53,7 +53,7 @@ export const routingApi = routingBaseApi.injectEndpoints({
 			query: ({ id, payload }) => ({
 				url: `/routing/groups/${encodeURIComponent(id)}`,
 				method: "PUT",
-				body: payload,
+				body: normalizeRoutingGroupPayload(payload),
 			}),
 			invalidatesTags: ["RoutingGroups", "RoutingOverview", "Models"],
 		}),
@@ -101,6 +101,17 @@ export const routingApi = routingBaseApi.injectEndpoints({
 		}),
 	}),
 });
+
+function normalizeRoutingGroupPayload(payload: RoutingGroupPayload): RoutingGroupPayload {
+	return {
+		...payload,
+		members: payload.members.map((member, index) => ({
+			...member,
+			weight: Number.isFinite(member.weight) ? Math.round(member.weight * 10) / 10 : 1,
+			position: index + 1,
+		})),
+	};
+}
 
 export const {
 	useGetRoutingGroupsQuery,

@@ -69,7 +69,7 @@ func TestRoundRobinAndWeighted(t *testing.T) {
 		t.Fatalf("round robin did not rotate: %s then %s", first.Members[0].Key(), second.Members[0].Key())
 	}
 	g.Strategy = configStrategyWeighted
-	g.Members[0].Weight = 3
+	g.Members[0].Weight = 2
 	counts := map[string]int{}
 	for i := 0; i < 40; i++ {
 		sel, _ := rt.Select(g, g.Members, "", now)
@@ -77,6 +77,26 @@ func TestRoundRobinAndWeighted(t *testing.T) {
 	}
 	if counts[g.Members[0].Key()] <= counts[g.Members[1].Key()] {
 		t.Fatalf("expected weighted member to win more often: %+v", counts)
+	}
+}
+
+func TestWeightedFractionalWeights(t *testing.T) {
+	rt := newRuntime()
+	g := testGroup()
+	g.Strategy = configStrategyWeighted
+	g.Members[0].Weight = 0.1
+	g.Members[1].Weight = 0.2
+	now := time.Now()
+	counts := map[string]int{}
+	for i := 0; i < 60; i++ {
+		selection, ok := rt.Select(g, g.Members, "", now)
+		if !ok {
+			t.Fatal("expected weighted selection")
+		}
+		counts[selection.Members[0].Key()]++
+	}
+	if counts[g.Members[1].Key()] <= counts[g.Members[0].Key()] {
+		t.Fatalf("expected 0.2 member to win more often: %+v", counts)
 	}
 }
 

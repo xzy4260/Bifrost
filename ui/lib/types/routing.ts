@@ -13,8 +13,8 @@ export const MIN_STICKY_TTL_SECONDS = 60;
 export const MAX_STICKY_TTL_SECONDS = 86400;
 export const DEFAULT_STICKY_TTL_SECONDS = 1800;
 export const DEFAULT_STICKY_HEADER = "x-bifrost-session-id";
-export const MIN_MEMBER_WEIGHT = 1;
-export const MAX_MEMBER_WEIGHT = 1000;
+export const MIN_MEMBER_WEIGHT = 0.1;
+export const MAX_MEMBER_WEIGHT = 2;
 
 /** Provider label catalog rows carry for a routing group's virtual model. */
 export const ROUTING_GROUP_PROVIDER = "bifrost-routing";

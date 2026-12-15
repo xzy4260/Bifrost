@@ -603,6 +603,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_routing_group_model_context_column"}, run: migrationAddRoutingGroupModelContextColumn},
 	{IDs: []string{"add_routing_group_max_output_tokens_column"}, run: migrationAddRoutingGroupMaxOutputTokensColumn},
 	{IDs: []string{"add_routing_group_member_key_ids_column"}, run: migrationAddRoutingGroupMemberKeyIDsColumn},
+	{IDs: []string{"alter_routing_group_member_weight_to_real"}, run: migrationRoutingGroupMemberWeightToReal},
 	{IDs: []string{"drop_legacy_routing_tables"}, run: migrationDropLegacyRoutingTables},
 }
 
@@ -17121,6 +17122,34 @@ func migrationAddRoutingGroupMemberKeyIDsColumn(ctx context.Context, db *gorm.DB
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error while running db migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationRoutingGroupMemberWeightToReal widens routing weights without
+// changing existing integer values (for example, 1 remains 1.0).
+func migrationRoutingGroupMemberWeightToReal(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "alter_routing_group_member_weight_to_real"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if !tx.Migrator().HasTable(&tables.TableRoutingGroupMember{}) || !tx.Migrator().HasColumn(&tables.TableRoutingGroupMember{}, "Weight") {
+				return nil
+			}
+			if tx.Dialector.Name() == "postgres" {
+				return tx.Exec("ALTER TABLE routing_group_members ALTER COLUMN weight TYPE DOUBLE PRECISION USING weight::double precision").Error
+			}
+			return tx.Migrator().AlterColumn(&tables.TableRoutingGroupMember{}, "Weight")
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: fractional routing weights cannot be represented by the previous integer column", migrationName)
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running %s migration: %w", migrationName, err)
 	}
 	return nil
 }

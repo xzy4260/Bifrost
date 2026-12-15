@@ -58,13 +58,13 @@ func (TableRoutingGroup) TableName() string { return "routing_groups" }
 
 // TableRoutingGroupMember is one upstream candidate inside a routing group.
 type TableRoutingGroupMember struct {
-	ID       string `gorm:"primaryKey;type:varchar(36)" json:"id"`
-	GroupID  string `gorm:"type:varchar(36);not null;uniqueIndex:idx_routing_group_member_unique" json:"group_id"`
-	Position int    `gorm:"not null;default:0" json:"position"`
-	Provider string `gorm:"type:varchar(64);not null;uniqueIndex:idx_routing_group_member_unique" json:"provider"`
-	Model    string `gorm:"type:varchar(255);not null;uniqueIndex:idx_routing_group_member_unique" json:"model"`
-	Weight   int    `gorm:"not null;default:1" json:"weight"`
-	Enabled  bool   `gorm:"not null;default:true" json:"enabled"`
+	ID       string  `gorm:"primaryKey;type:varchar(36)" json:"id"`
+	GroupID  string  `gorm:"type:varchar(36);not null;uniqueIndex:idx_routing_group_member_unique" json:"group_id"`
+	Position int     `gorm:"not null;default:0" json:"position"`
+	Provider string  `gorm:"type:varchar(64);not null;uniqueIndex:idx_routing_group_member_unique" json:"provider"`
+	Model    string  `gorm:"type:varchar(255);not null;uniqueIndex:idx_routing_group_member_unique" json:"model"`
+	Weight   float64 `gorm:"not null;default:1" json:"weight"`
+	Enabled  bool    `gorm:"not null;default:true" json:"enabled"`
 	// KeyIDs narrows the member to specific provider keys. Empty means "every
 	// key configured on the provider", which is the default pool behaviour.
 	KeyIDs []string `gorm:"type:text;serializer:json;default:null" json:"key_ids,omitempty"`

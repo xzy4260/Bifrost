@@ -764,7 +764,7 @@ type MemberHealth struct {
 	GroupName    string     `json:"group_name"`
 	Provider     string     `json:"provider"`
 	Model        string     `json:"model"`
-	Weight       int        `json:"weight"`
+	Weight       float64    `json:"weight"`
 	Enabled      bool       `json:"enabled"`
 	Cooling      bool       `json:"cooling"`
 	CoolingUntil *time.Time `json:"cooling_until,omitempty"`
@@ -809,10 +809,10 @@ func (p *RoutingPlugin) DecisionList(limit int) []Decision { return p.runtime.De
 
 // MemberView is one ordered candidate in a route test.
 type MemberView struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Weight   int    `json:"weight"`
-	Position int    `json:"position"`
+	Provider string  `json:"provider"`
+	Model    string  `json:"model"`
+	Weight   float64 `json:"weight"`
+	Position int     `json:"position"`
 }
 
 // RouteTestResult is the read-only result of POST /api/routing/routes/test.
